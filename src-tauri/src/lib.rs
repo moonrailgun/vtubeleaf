@@ -1,3 +1,4 @@
+mod ai_avatar;
 mod assets;
 mod camera;
 mod downloads;
@@ -215,11 +216,11 @@ async fn choose_model(
             "file" => dialog
                 .add_filter(
                     locale::text([
-                        "Live2D model (model3.json / ZIP)",
-                        "Live2D 模型（model3.json / ZIP）",
-                        "Live2D モデル（model3.json / ZIP）",
-                        "Modelo de Live2D (model3.json / ZIP)",
-                        "Modèle Live2D (model3.json / ZIP)",
+                        "Live2D / Leaf2D model (model3.json / leaf2d.json / ZIP)",
+                        "Live2D / Leaf2D 模型（model3.json / leaf2d.json / ZIP）",
+                        "Live2D / Leaf2D モデル（model3.json / leaf2d.json / ZIP）",
+                        "Modelo Live2D / Leaf2D (model3.json / leaf2d.json / ZIP)",
+                        "Modèle Live2D / Leaf2D (model3.json / leaf2d.json / ZIP)",
                     ]),
                     &["json", "zip"],
                 )
@@ -761,6 +762,13 @@ pub fn run() {
             read_model_preview,
             save_model_preview,
             read_model_resource,
+            ai_avatar::ai_generate_image,
+            ai_avatar::save_leaf2d_model,
+            ai_avatar::update_leaf2d_model,
+            ai_avatar::replace_leaf2d_model,
+            ai_avatar::export_leaf2d_zip,
+            ai_avatar::choose_image_files,
+            ai_avatar::read_image_paths,
             start_openseeface,
             stop_openseeface,
             start_nvidia,

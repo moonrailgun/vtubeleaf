@@ -6,8 +6,8 @@
     "scripts/licenses.hbs": "d610eaccb5fa21eda12278ccb82387c024deb4c65ebe64fdfa706c2a06cb620d",
     "scripts/licenses.mjs": "435e51b6bea761c64d7e8cae1e28797db5e12c808595be456f6737bb49e95ee0",
     "scripts/setup-assets.mjs": "266596132d87c5426fb8bb55601155a1c36570a31fdabdde358cb895595c176a",
-    "src-tauri/Cargo.lock": "9005308d68f1ec7912aad84ad3050cc66dffb87fe1293588de551e7892a78fd1",
-    "src-tauri/Cargo.toml": "b39085307ce649fda3d788fef15593082408efe81d34ee8af1a0778235ff5ca5",
+    "src-tauri/Cargo.lock": "c6fc82280d5345170d8ef3db74e68b69cbeac5addbbeab24ef3c3d35fedae7b6",
+    "src-tauri/Cargo.toml": "aa17d91add37a6771e476ca4f24316882691371b386f0d8b983e36eb8a828799",
     "src-tauri/about.toml": "5023e7d6d9b2a82666774bce222a7e0c3296f21a90c4461dd2c46117b8f6afa8"
   },
   "outputs": {
