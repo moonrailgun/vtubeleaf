@@ -37,6 +37,22 @@ import type { OutputFrame, OutputState } from './output';
 import { AppUpdater } from './updater';
 import { version } from '../package.json';
 import { lang, t } from './i18n';
+import type { Leaf2DDocument } from './leaf2d/types';
+import type { Leaf2DPartSummary } from './leaf2d/stage-model';
+import {
+  loadLeaf2DPackageFromResources,
+  uint8ToBase64,
+  type Leaf2DPackage,
+} from './leaf2d/auto-rig';
+
+export type LiveTrackingSample = {
+  tracking: 'stopped' | 'starting' | 'running' | 'paused';
+  detected: boolean;
+  trackingLost: boolean;
+  face: Partial<Face> | null;
+  trackingFace: Partial<Face> | null;
+  settings: Settings;
+};
 
 export function createStudio(
   container: HTMLElement,
@@ -53,6 +69,7 @@ export function createStudio(
   let library: ModelInfo[] = [];
   let libraryDirectory = '';
   let dropActive = false;
+  let customDropHandler: ((paths: string[]) => void) | null = null;
   let selectedItem = '';
   let sceneBusy = false;
   let cameraStatus: CameraStatus = {
@@ -68,6 +85,8 @@ export function createStudio(
   let lastFace: Partial<Face> | null = null;
   let lastFaceAt = 0;
   let lastDetectedFaceAt = 0;
+  let latestFace: Partial<Face> | null = null;
+  let latestTrackingFace: Partial<Face> | null = null;
   let tracking: 'stopped' | 'starting' | 'running' | 'paused' = 'stopped';
   let phone: PhoneStatus | null = null;
   let phoneDevice = '';
@@ -180,6 +199,9 @@ export function createStudio(
     expressions: stage?.expressions ?? [],
     motions: stage?.motions ?? [],
     physicsGroups: stage?.physicsGroups ?? [],
+    isLeaf2D: stage?.isLeaf2D ?? false,
+    wireframeVisible: stage?.wireframeVisible ?? false,
+    leafParts: stage?.leafParts ?? ([] as Leaf2DPartSummary[]),
     activeExpressions: new Set(stage?.activeExpressions),
     recording: recording.active,
     duration: recording.duration,
@@ -442,6 +464,8 @@ export function createStudio(
       trackingOperation++;
       tracking = 'stopped';
       lastFace = null;
+      latestFace = null;
+      latestTrackingFace = null;
       phone = null;
       cancelCalibration();
       notify(error, true);
@@ -452,6 +476,8 @@ export function createStudio(
     trackingOperation++;
     tracking = 'stopped';
     lastFace = null;
+    latestFace = null;
+    latestTrackingFace = null;
     faceStatus = t('studio.trackingStopped');
     faceInput = {};
     phone = null;
@@ -962,6 +988,8 @@ export function createStudio(
       const operation = ++trackingOperation;
       tracking = 'starting';
       lastFace = null;
+      latestFace = null;
+      latestTrackingFace = null;
       lastFaceAt = 0;
       mapper.reset();
       lastDetectedFaceAt = performance.now();
@@ -1021,6 +1049,8 @@ export function createStudio(
       audio.pause(tracking === 'paused');
       cancelCalibration();
       lastFace = null;
+      latestFace = null;
+      latestTrackingFace = null;
       notify(tracking === 'paused' ? t('studio.paused') : t('studio.resumed'));
     },
     calibrate(mode: 'neutral' | 'eyes' = 'neutral') {
@@ -1106,6 +1136,105 @@ export function createStudio(
       if (sceneBusy) return;
       if (!native) return notify(t('studio.importNeedsDesktop'));
       await loadModel(() => invoke<ModelInfo | null>('choose_model', { kind }));
+    },
+    setStudioDropHandler(handler: ((paths: string[]) => void) | null) {
+      customDropHandler = handler;
+      if (handler && dropActive) {
+        dropActive = false;
+        publish();
+      }
+    },
+    setWireframeVisible(visible: boolean) {
+      stage?.setWireframeVisible(visible);
+      publish();
+    },
+    setLeafPartOpacity(partId: string, opacity: number) {
+      stage?.setLeafPartOpacity(partId, opacity);
+      publish();
+    },
+    readLeafDocument(): Leaf2DDocument | null {
+      return stage?.leafDocument ? structuredClone(stage.leafDocument) : null;
+    },
+    readLiveTracking(): LiveTrackingSample {
+      const now = performance.now();
+      const detected =
+        tracking === 'running' && isFace(lastFace) && now - lastFaceAt < settings.lostDelay * 1000;
+      const trackingLost =
+        tracking === 'running' && now - lastDetectedFaceAt >= settings.lostDelay * 1000;
+      return {
+        tracking,
+        detected,
+        trackingLost,
+        face: latestFace,
+        trackingFace: latestTrackingFace,
+        settings,
+      };
+    },
+    async loadLeaf2DPackage(entry: ModelInfo): Promise<Leaf2DPackage> {
+      if (!native) throw new Error(t('studio.aiSaveNeedsDesktop'));
+      return await loadLeaf2DPackageFromResources(entry, async (resource) => {
+        const buf = await invoke<ArrayBuffer>('read_model_resource', { id: entry.id, resource });
+        return new Uint8Array(buf);
+      });
+    },
+    async saveGeneratedModel(pkg: Leaf2DPackage) {
+      if (sceneBusy || disposed) return;
+      if (!native) return notify(t('studio.aiSaveNeedsDesktop'));
+      const encoder = new TextEncoder();
+      pkg.files.set(pkg.entryFile, encoder.encode(JSON.stringify(pkg.document, null, 2)));
+      const files = [...pkg.files.entries()].map(([path, bytes]) => ({
+        path,
+        dataBase64: uint8ToBase64(bytes),
+      }));
+      await loadModel(() => invoke<ModelInfo>('save_leaf2d_model', { files }));
+    },
+    async replaceGeneratedModel(id: string, pkg: Leaf2DPackage) {
+      if (sceneBusy || disposed) return;
+      if (!native) return notify(t('studio.aiSaveNeedsDesktop'));
+      const encoder = new TextEncoder();
+      pkg.files.set(pkg.entryFile, encoder.encode(JSON.stringify(pkg.document, null, 2)));
+      const files = [...pkg.files.entries()].map(([path, bytes]) => ({
+        path,
+        dataBase64: uint8ToBase64(bytes),
+      }));
+      await loadModel(() => invoke<ModelInfo>('replace_leaf2d_model', { id, files }));
+    },
+    async exportLeaf2DZip(pkg: Leaf2DPackage): Promise<boolean> {
+      const encoder = new TextEncoder();
+      pkg.files.set(pkg.entryFile, encoder.encode(JSON.stringify(pkg.document, null, 2)));
+      if (native) {
+        const files = [...pkg.files.entries()].map(([path, bytes]) => ({
+          path,
+          dataBase64: uint8ToBase64(bytes),
+        }));
+        return await invoke<boolean>('export_leaf2d_zip', { name: pkg.slug, files });
+      }
+      // Browser preview fallback: download the `.leaf2d.json` spec cleanly.
+      const blob = new Blob([JSON.stringify(pkg.document, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = pkg.entryFile;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return true;
+    },
+    async updateActiveLeafDocument(doc: Leaf2DDocument) {
+      if (!stage || !model || !stage.isLeaf2D || disposed) return;
+      stage.patchLeaf2D({ Rig: doc.Rig, Layers: doc.Layers, Physics: doc.Physics });
+      publish();
+      if (native && !model.builtin) {
+        const updated = await invoke<ModelInfo>('update_leaf2d_model', {
+          id: model.id,
+          documentJson: JSON.stringify(doc, null, 2),
+        });
+        model = updated;
+        updateLibrary(updated);
+        modelRevision++;
+        outputStale = true;
+        publish();
+      }
+      notify(t('studio.rigUpdated'));
     },
     async openLibrary() {
       if (!native) return notify(t('studio.libraryNeedsDesktop'));
@@ -1491,6 +1620,10 @@ export function createStudio(
       if (disposed) return;
       await own(
         getCurrentWindow().onDragDropEvent(({ payload }) => {
+          if (customDropHandler) {
+            if (payload.type === 'drop') customDropHandler(payload.paths);
+            return;
+          }
           dropActive = payload.type === 'enter' || payload.type === 'over';
           publish();
           if (payload.type === 'drop') void run(() => actions.importPaths(payload.paths));
@@ -1672,6 +1805,8 @@ export function createStudio(
         ...face,
         ...audio.read(settings.micGain, settings.micNoiseGate, settings.voiceTemplates),
       };
+    latestFace = face;
+    latestTrackingFace = trackingFace;
     if (stage && failedRevision !== modelRevision) {
       try {
         stage.trackingLost =

@@ -7,6 +7,9 @@ import { SceneLayers, type SceneFrames } from './scene-renderer';
 import { physicsGroupsFromJson, wrapPhysics, type PhysicsGroup } from './physics';
 import { layoutMasks, maskBufferSize } from './masks';
 import { t } from './i18n';
+import { isLeaf2DEntry, parseLeaf2DDocument, type Leaf2DDocument } from './leaf2d/types';
+import { Leaf2DModel, type Leaf2DPartSummary } from './leaf2d/stage-model';
+import type { CubismExpressionJson, CubismMotionJson } from './leaf2d/animation';
 
 install(PIXI);
 // Deformed meshes minify unevenly; without this the mip level follows the blurrier axis.
@@ -134,6 +137,7 @@ export class AvatarStage {
   private camera: OutputTarget = {};
   private cameraBackground?: { color: string; rgba: number[] };
   private model?: Live2DModel;
+  private leafModel?: Leaf2DModel;
   private urls: string[] = [];
   private generation = 0;
   private compositionGeneration = 0;
@@ -172,7 +176,37 @@ export class AvatarStage {
   };
 
   get currentMotion() {
-    return this.playing?.id ?? '';
+    return this.leafModel?.currentMotionId ?? this.playing?.id ?? '';
+  }
+
+  get isLeaf2D() {
+    return !!this.leafModel;
+  }
+
+  get leafDocument(): Leaf2DDocument | undefined {
+    return this.leafModel?.document;
+  }
+
+  get leafParts(): Leaf2DPartSummary[] {
+    return this.leafModel?.getPartSummaries() ?? [];
+  }
+
+  get wireframeVisible(): boolean {
+    return this.leafModel?.wireframeVisible ?? false;
+  }
+
+  setWireframeVisible(visible: boolean) {
+    this.leafModel?.setWireframeVisible(visible);
+    if (!this.sharedApp) this.app.render();
+  }
+
+  setLeafPartOpacity(partId: string, opacity: number) {
+    this.leafModel?.setPartOpacity(partId, opacity);
+  }
+
+  patchLeaf2D(patch: Partial<Pick<Leaf2DDocument, 'Rig' | 'Layers' | 'Physics'>>) {
+    this.leafModel?.applyDocumentPatch(patch);
+    if (!this.sharedApp) this.app.render();
   }
 
   /** Parameter values of the last model update; a new object after each update. */
@@ -219,6 +253,7 @@ export class AvatarStage {
 
   async load(info: ModelInfo) {
     const generation = ++this.generation;
+    if (isLeaf2DEntry(info.entry)) return this.loadLeaf2D(info, generation);
     const urls: string[] = [];
     let candidate: Live2DModel | undefined;
     try {
@@ -340,6 +375,8 @@ export class AvatarStage {
       if (maskBufferSize(masks) !== 256) renderer.setClippingMaskBufferSize(maskBufferSize(masks));
       this.stopMotion();
       this.model?.destroy({ children: true, texture: true, baseTexture: true });
+      this.leafModel?.destroy();
+      this.leafModel = undefined;
       this.urls.forEach(URL.revokeObjectURL);
       this.urls = urls;
       this.model = candidate;
@@ -543,6 +580,129 @@ export class AvatarStage {
     }
   }
 
+  private async loadLeaf2D(info: ModelInfo, generation: number): Promise<boolean> {
+    const urls: string[] = [];
+    let candidate: Leaf2DModel | undefined;
+    try {
+      const bytes = await invoke<ArrayBuffer>('read_model_resource', {
+        id: info.id,
+        resource: info.entry,
+      });
+      const doc = parseLeaf2DDocument(JSON.parse(new TextDecoder().decode(bytes)));
+      const refs = doc.FileReferences ?? {};
+      const motionDefinitions = Object.entries(refs.Motions ?? {}).flatMap(([group, entries]) =>
+        entries.map((entry, index) => ({
+          id: `${group}:${index}`,
+          name: `${group} · ${index + 1}`,
+          group,
+          file: entry.File,
+          definition: { ...entry },
+        })),
+      );
+      const expressionDefinitions = (refs.Expressions ?? []).map((entry, index) => ({
+        id: String(index),
+        name: entry.Name || t('renderer.expressionFallback', { index: index + 1 }),
+        file: entry.File,
+      }));
+      for (const entry of info.vtsResources?.expressions ?? [])
+        expressionDefinitions.push({ id: `vts:${entry.file}`, ...entry });
+      for (const entry of info.vtsResources?.motions ?? [])
+        motionDefinitions.push({
+          id: `vts:${entry.file}`,
+          group: 'VTS',
+          ...entry,
+          definition: { File: entry.file },
+        });
+
+      const paths = new Set<string>();
+      for (const layer of doc.Layers) paths.add(layer.File);
+      if (refs.DisplayInfo) paths.add(refs.DisplayInfo);
+      for (const def of expressionDefinitions) paths.add(def.file);
+      for (const def of motionDefinitions) {
+        paths.add(def.file);
+        if (def.definition.Sound) paths.add(def.definition.Sound);
+      }
+
+      const documents = new Map<string, MotionData & ExpressionData>();
+      let displayDocument: unknown;
+      const resolved = new Map<string, string>();
+      for (const path of paths) {
+        const resource = path.replace(/^\.\//, '');
+        if (!info.files.includes(resource)) throw new Error(t('renderer.unverifiedResource'));
+        const data = await invoke<ArrayBuffer>('read_model_resource', { id: info.id, resource });
+        if (/\.(motion3|exp3)\.json$/i.test(path)) {
+          documents.set(path, JSON.parse(new TextDecoder().decode(data)));
+        } else if (path === refs.DisplayInfo) {
+          displayDocument = JSON.parse(new TextDecoder().decode(data));
+        } else {
+          const type = /\.wav$/i.test(path)
+            ? 'audio/wav'
+            : /\.mp3$/i.test(path)
+              ? 'audio/mpeg'
+              : /\.ogg$/i.test(path)
+                ? 'audio/ogg'
+                : /\.png$/i.test(path)
+                  ? 'image/png'
+                  : /\.webp$/i.test(path)
+                    ? 'image/webp'
+                    : /\.jpe?g$/i.test(path)
+                      ? 'image/jpeg'
+                      : 'application/octet-stream';
+          const url = URL.createObjectURL(new Blob([data], { type }));
+          urls.push(url);
+          resolved.set(path, url);
+        }
+      }
+
+      candidate = await Leaf2DModel.create(doc, resolved, displayDocument);
+      if (generation !== this.generation) {
+        candidate.destroy();
+        urls.forEach(URL.revokeObjectURL);
+        return false;
+      }
+
+      this.stopMotion();
+      this.model?.destroy({ children: true, texture: true, baseTexture: true });
+      this.model = undefined;
+      this.leafModel?.destroy();
+      this.urls.forEach(URL.revokeObjectURL);
+      this.urls = urls;
+      this.leafModel = candidate;
+      this.values = {};
+      this.playing = undefined;
+      this.held = {};
+      this.heldMotion = '';
+      this.activeExpressions.clear();
+      this.expressionExpiry.clear();
+      this.expressionLayers.clear();
+      this.trackingLost = false;
+      this.expressionIds.clear();
+      this.resetSnapshot();
+      this.physicsGroups = this.passive ? [] : candidate.physicsGroups;
+      this.parameters = candidate.parameters;
+      this.motions = motionDefinitions
+        .filter((def) => documents.has(def.file))
+        .map((def) => ({
+          ...def,
+          data: documents.get(def.file)!,
+          sound: def.definition.Sound ? resolved.get(def.definition.Sound) : undefined,
+        }));
+      this.expressions = expressionDefinitions
+        .filter((def) => documents.has(def.file))
+        .map((def) => ({
+          ...def,
+          data: documents.get(def.file)!,
+        }));
+      this.content.addChild(candidate.container);
+      this.layout();
+      return true;
+    } catch {
+      candidate?.destroy();
+      for (const url of urls) URL.revokeObjectURL(url);
+      throw new Error(t('renderer.renderFailed'));
+    }
+  }
+
   display(settings: Settings) {
     this.settings = settings;
     if (!settings.motionSound) this.stopMotionAudio();
@@ -741,6 +901,11 @@ export class AvatarStage {
   }
 
   centeredItem() {
+    if (this.leafModel) {
+      this.leafModel.container.position.set(0);
+      this.leafModel.container.scale.set(1);
+      return;
+    }
     if (!this.model) return;
     this.model.anchor.set(0.5);
     this.model.position.set(0);
@@ -748,6 +913,7 @@ export class AvatarStage {
   }
 
   thumbnail() {
+    if (this.leafModel) return this.leafThumbnail();
     if (!this.model) throw new Error(t('renderer.notLoaded'));
     const model = this.model;
     const scale = model.scale.clone(),
@@ -825,6 +991,76 @@ export class AvatarStage {
     }
   }
 
+  private leafThumbnail() {
+    const leaf = this.leafModel!;
+    const node = leaf.container;
+    const scale = node.scale.clone();
+    const position = node.position.clone();
+    const rotation = node.rotation;
+    const visible = node.visible;
+    const wireframe = leaf.wireframeVisible;
+    const { width, height } = this.app.screen;
+    const hidden = this.layers?.root.children.filter((c) => c !== this.content && c.visible) ?? [];
+    hidden.forEach((c) => {
+      c.visible = false;
+    });
+    node.visible = true;
+    node.rotation = 0;
+    leaf.setWireframeVisible(false);
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 256;
+    try {
+      this.app.renderer.resize(512, 512);
+      const fit = Math.min(512 / leaf.width, 512 / leaf.height) * 0.92;
+      node.scale.set(fit);
+      node.position.set(256, 256);
+      leaf.update({ dtMs: 16, values: {}, incomingParts: {}, passive: true, trackingLost: false });
+      this.app.render();
+      const frame = document.createElement('canvas');
+      frame.width = frame.height = 512;
+      const context = frame.getContext('2d')!;
+      context.drawImage(this.app.view, 0, 0, 512, 512);
+      const pixels = context.getImageData(0, 0, 512, 512).data;
+      let left = 512,
+        top = 512,
+        right = 0,
+        bottom = 0;
+      for (let i = 3; i < pixels.length; i += 4) {
+        if (pixels[i] < 32) continue;
+        const x = ((i - 3) / 4) % 512,
+          y = Math.floor((i - 3) / 4 / 512);
+        left = Math.min(left, x);
+        right = Math.max(right, x);
+        top = Math.min(top, y);
+        bottom = Math.max(bottom, y);
+      }
+      if (right <= left || bottom <= top) throw new Error(t('renderer.emptyPreview'));
+      let side = Math.min(bottom - top, Math.max(right - left, (bottom - top) * 0.45));
+      let x = (left + right - side) / 2;
+      let y = top;
+      const head = leaf.document.HeadBox;
+      if (head && head.Width > 0 && head.Height > 0) {
+        side = Math.max(head.Width, head.Height) * fit * 1.65;
+        x = 256 + (head.X + head.Width / 2 - leaf.width / 2) * fit - side / 2;
+        y = 256 + (head.Y + head.Height / 2 - leaf.height / 2) * fit - side / 2;
+      }
+      y = Math.max(y, top - side * 0.06);
+      canvas.getContext('2d')!.drawImage(frame, x, y, side, side, 0, 0, 256, 256);
+      return canvas;
+    } finally {
+      this.app.renderer.resize(width, height);
+      node.scale.copyFrom(scale);
+      node.position.copyFrom(position);
+      node.rotation = rotation;
+      node.visible = visible;
+      leaf.setWireframeVisible(wireframe);
+      hidden.forEach((c) => {
+        c.visible = true;
+      });
+      this.app.render();
+    }
+  }
+
   private layout() {
     if (this.sharedApp) return;
     const { width, height } = this.container.getBoundingClientRect();
@@ -846,6 +1082,20 @@ export class AvatarStage {
       renderer.resolution = resolution;
       renderer.resize(width, height);
     }
+    if (this.leafModel && this.settings) {
+      const leaf = this.leafModel;
+      const s = this.settings;
+      leaf.container.visible = s.modelVisible;
+      const box = outputBox(width, height, s.outputAspect);
+      this.modelScale = Math.min(box.width / leaf.width, box.height / leaf.height) * 0.92 * s.zoom;
+      leaf.container.rotation = (s.rotation * Math.PI) / 180;
+      leaf.container.scale.set(this.modelScale * this.depthScale);
+      leaf.container.position.set(
+        box.x + box.width * (0.5 + s.x),
+        box.y + box.height * (0.5 + s.y),
+      );
+      return;
+    }
     if (!this.model || !this.settings) return;
     const model = this.model,
       s = this.settings;
@@ -863,8 +1113,31 @@ export class AvatarStage {
 
   playMotion(id: string, mode: MotionMode = 'once', idle = false) {
     const entry = this.motions.find((m) => m.id === id);
+    if (!entry || this.passive) return;
+    if (this.leafModel) {
+      this.stopMotion();
+      const fade = this.settings?.hotkeyOptions[`motion:${id}`]?.fadeSeconds;
+      this.leafModel.playMotion(
+        { ...entry, data: entry.data as unknown as CubismMotionJson },
+        mode,
+        idle,
+        fade,
+      );
+      if (entry.sound && this.settings?.motionSound && !this.sharedApp) {
+        const audio = new Audio(entry.sound);
+        this.motionAudio = audio;
+        audio.loop = mode === 'loop';
+        void audio.play().catch(() => {
+          if (this.motionAudio === audio) {
+            this.stopMotionAudio();
+            this.onWarning?.(t('renderer.motionSoundFailed'));
+          }
+        });
+      }
+      return;
+    }
     const internal = this.model?.internalModel as Cubism4InternalModel | undefined;
-    if (!entry || !internal || this.passive) return;
+    if (!internal) return;
     this.stopMotion();
     const motion = internal.motionManager.createMotion(
       entry.data,
@@ -926,6 +1199,7 @@ export class AvatarStage {
 
   stopMotion() {
     this.stopMotionAudio();
+    this.leafModel?.stopMotion();
     (this.model?.internalModel as Cubism4InternalModel | undefined)?.motionManager.stopAllMotions();
     this.playing = undefined;
     this.held = {};
@@ -941,15 +1215,23 @@ export class AvatarStage {
   }
 
   captureHeldParameters() {
+    if (this.leafModel) {
+      if (this.leafModel.isHoldingMotion) throw new Error(t('renderer.holdMotionPlaying'));
+      return this.leafModel.captureHeldParameters();
+    }
     if (this.playing?.mode === 'hold') throw new Error(t('renderer.holdMotionPlaying'));
     return { ...this.held };
   }
 
   restoreDefaultAppearance(settings: Settings) {
     this.stopMotion();
-    for (const p of this.parameters) {
-      const value = settings.defaultHeldParameters[p.id];
-      if (Number.isFinite(value)) this.held[p.id] = clamp(value, p.min, p.max);
+    if (this.leafModel) {
+      this.leafModel.restoreHeldParameters(settings.defaultHeldParameters);
+    } else {
+      for (const p of this.parameters) {
+        const value = settings.defaultHeldParameters[p.id];
+        if (Number.isFinite(value)) this.held[p.id] = clamp(value, p.min, p.max);
+      }
     }
     this.restoreExpressions(settings.defaultExpressions);
   }
@@ -960,9 +1242,28 @@ export class AvatarStage {
 
   setExpression(id: string, active: boolean, seconds?: number, fadeSeconds?: number) {
     const entry = this.expressions.find((e) => e.id === id);
+    if (!entry || this.passive) return;
+    if (this.leafModel) {
+      this.expressionExpiry.delete(id);
+      if (active) {
+        this.activeExpressions.add(id);
+        if (seconds) this.expressionExpiry.set(id, performance.now() + seconds * 1000);
+      } else {
+        this.activeExpressions.delete(id);
+      }
+      const configured =
+        fadeSeconds ?? this.settings?.hotkeyOptions[`expression:${id}`]?.fadeSeconds;
+      this.leafModel.setExpression(
+        id,
+        entry.data as unknown as CubismExpressionJson,
+        active,
+        configured,
+      );
+      return;
+    }
     const manager = (this.model?.internalModel as Cubism4InternalModel | undefined)?.motionManager
       .expressionManager;
-    if (!entry || !manager || this.passive) return;
+    if (!manager) return;
     this.expressionExpiry.delete(id);
     if (active) {
       this.activeExpressions.add(id);
@@ -988,6 +1289,12 @@ export class AvatarStage {
   }
 
   clearExpressions(fadeSeconds?: number) {
+    if (this.leafModel) {
+      for (const id of [...this.activeExpressions])
+        this.setExpression(id, false, undefined, fadeSeconds);
+      this.expressionExpiry.clear();
+      return;
+    }
     for (const id of this.expressionLayers.keys())
       this.setExpression(id, false, undefined, fadeSeconds);
     this.expressionExpiry.clear();
@@ -998,6 +1305,7 @@ export class AvatarStage {
     this.expressionExpiry.clear();
     this.expressionLayers.clear();
     this.expressionIds.clear();
+    this.leafModel?.clearExpressions();
     for (const id of ids) this.setExpression(id, true, undefined, 0);
   }
 
@@ -1013,7 +1321,10 @@ export class AvatarStage {
     depthScale = 1,
   ) {
     this.depthScale = Number.isFinite(depthScale) ? Math.min(1.5, Math.max(0.5, depthScale)) : 1;
-    if (!this.sharedApp) this.model?.scale.set(this.modelScale * this.depthScale);
+    if (!this.sharedApp) {
+      this.model?.scale.set(this.modelScale * this.depthScale);
+      this.leafModel?.container.scale.set(this.modelScale * this.depthScale);
+    }
     for (const [id, expiry] of this.expressionExpiry)
       if (performance.now() >= expiry) this.setExpression(id, false);
     this.values = values;
@@ -1021,11 +1332,34 @@ export class AvatarStage {
     if (!this.passive && !this.sharedApp) {
       const idle =
         (this.trackingLost && this.settings?.lostIdleMotion) || this.settings?.idleMotion;
-      if (this.playing?.idle && this.playing.id !== idle) this.stopMotion();
-      if (!this.playing && !Object.keys(this.held).length && idle)
-        this.playMotion(idle, 'loop', true);
+      if (this.leafModel) {
+        if (this.leafModel.isPlayingIdle && this.leafModel.currentMotionId !== idle)
+          this.stopMotion();
+        if (!this.leafModel.isPlayingMotion && !this.leafModel.hasHeldParameters && idle)
+          this.playMotion(idle, 'loop', true);
+      } else {
+        if (this.playing?.idle && this.playing.id !== idle) this.stopMotion();
+        if (!this.playing && !Object.keys(this.held).length && idle)
+          this.playMotion(idle, 'loop', true);
+      }
     }
-    this.model?.update(Math.min(dt, 100));
+    if (this.leafModel) {
+      const snap = this.leafModel.update({
+        dtMs: Math.min(dt, 100),
+        values,
+        incomingParts: parts,
+        settings: this.settings,
+        passive: this.passive,
+        trackingLost: this.trackingLost,
+        onMotionFinished: () => this.stopMotionAudio(),
+      });
+      this.resetSnapshot({
+        parameters: { ids: snap.paramIds, values: snap.paramValues },
+        parts: { ids: snap.partIds, values: snap.partValues },
+      });
+    } else {
+      this.model?.update(Math.min(dt, 100));
+    }
     if (this.settings)
       this.layers?.draw(
         this.settings,
@@ -1047,6 +1381,8 @@ export class AvatarStage {
     this.depthScale = 1;
     this.model?.destroy({ children: true, texture: true, baseTexture: true });
     this.model = undefined;
+    this.leafModel?.destroy();
+    this.leafModel = undefined;
     this.urls.forEach(URL.revokeObjectURL);
     this.urls = [];
     this.parameters = [];
