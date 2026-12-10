@@ -6,7 +6,7 @@
 
 VTubeLeaf is free avatar software for **Windows and macOS**, with **experimental Linux x64 support**. Using your webcam, it makes a Live2D character blink, talk and turn its head along with you — for streaming, screen recording or video calls.
 
-Your camera feed is processed on your computer and never uploaded. Three characters are built in, so you can try it right after installing. The interface is available in English, Chinese, Japanese, Spanish and French. It follows your system language by default, or pick one under “Connect → Quality and general → Language”.
+Your camera feed is processed on your computer and never uploaded. Four characters are built in (including the original AI-generated Live2D-style avatar **Leafy**), so you can try it right after installing. The interface is available in English, Chinese, Japanese, Spanish and French. It follows your system language by default, or pick one under “Connect → Quality and general → Language”.
 
 **[Download from the website](https://vtubeleaf.vercel.app/) · [Releases and downloads](https://github.com/moonrailgun/vtubeleaf/releases/latest) · [Report an issue](https://github.com/moonrailgun/vtubeleaf/issues)**
 
@@ -20,7 +20,7 @@ On first launch, allow the app to use your camera. If you want the character's m
 
 ## Getting started
 
-1. Open “Library” and pick a built-in character: **Haru, Hiyori or Mao**.
+1. Open “Library” and pick a built-in character: **Haru, Hiyori, Mao or Leafy**.
 2. In “Tracking”, choose your camera and click “Start tracking”.
 3. Face the camera with your eyes naturally open and mouth closed, click “Calibrate neutral pose” and hold still as prompted so the character learns your resting expression.
 4. Turn your head, blink and talk to see how the character responds.
@@ -30,7 +30,7 @@ Even lighting on your face helps, and keep your eyes and mouth uncovered. Recali
 
 ## Use your own character
 
-Drag a complete Live2D model folder or ZIP archive into the window to add it to “Library”. You can also pick the model's `.model3.json` file — keep the other resource files next to it.
+Drag a complete Live2D (`.model3.json`) or Leaf2D (`.leaf2d.json`) model folder or ZIP archive into the window to add it to “Library”. You can also click “AI Create” in “Library” to generate a ready-to-use Live2D-style avatar directly with AI layer splitting, or auto-rig your own character illustration or split PNG layers.
 
 The app keeps its own copy after importing, so moving the original files won't affect the character in your library. Click a character card to switch to it.
 

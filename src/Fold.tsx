@@ -3,9 +3,17 @@ import { ChevronDown } from 'lucide-react';
 import { Button } from './components/ui/button';
 import { Collapsible, CollapsibleTrigger, CollapsibleContent } from './components/ui/collapsible';
 
-export function Fold({ title, children }: { title: string; children: ReactNode }) {
+export function Fold({
+  title,
+  children,
+  defaultOpen,
+}: {
+  title: string;
+  children: ReactNode;
+  defaultOpen?: boolean;
+}) {
   return (
-    <Collapsible className="fold">
+    <Collapsible className="fold" defaultOpen={defaultOpen}>
       <CollapsibleTrigger asChild>
         <Button variant="ghost" className="fold-trigger">
           {title}

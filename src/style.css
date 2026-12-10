@@ -375,6 +375,31 @@ body.about {
 .output-button span {
   margin-left: 20px;
 }
+.live2d-studio-button {
+  border-color: #df9cb7;
+  background: #fdf2f7;
+  color: #a83361;
+  font-weight: 650;
+}
+.live2d-studio-button:hover {
+  border-color: #d34477;
+  background: #fae4ee;
+  color: #8f224d;
+}
+.studio-checkerboard {
+  background-color: #f4f4f6;
+  background-image:
+    linear-gradient(45deg, #e1e3e8 25%, transparent 25%),
+    linear-gradient(-45deg, #e1e3e8 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #e1e3e8 75%),
+    linear-gradient(-45deg, transparent 75%, #e1e3e8 75%);
+  background-size: 16px 16px;
+  background-position:
+    0 0,
+    0 8px,
+    8px -8px,
+    -8px 0;
+}
 .studio {
   position: fixed;
   inset: 0;
@@ -1262,9 +1287,34 @@ h1 {
 }
 .library-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+}
+.library-actions > :last-child {
+  margin-left: auto;
+}
+.ai-dialog-controls {
+  scrollbar-width: thin;
+  scrollbar-color: #e3cfdc transparent;
+}
+#live2d-studio [data-slot='input'] {
+  min-height: 0;
+  border-radius: 8px;
+}
+@keyframes studio-spin {
+  from {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  to {
+    transform: translate3d(0, 0, 0) rotate(360deg);
+  }
+}
+.studio-spinner-rotor {
+  transform-origin: 50% 50%;
+  animation: studio-spin 0.85s linear infinite;
+  will-change: transform;
+  backface-visibility: hidden;
 }
 .model-import-menu {
   z-index: 30;
