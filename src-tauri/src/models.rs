@@ -104,12 +104,30 @@ const CHECK_RESOURCE_FAILED: [&str; 5] = [
 ];
 
 const ENTRY_INACCESSIBLE: [&str; 5] = [
-    "Could not access the model3.json file",
+    "Could not access the model entry file",
     "无法访问模型入口",
-    "model3.json ファイルにアクセスできません",
-    "No se pudo acceder al archivo model3.json",
-    "Impossible d’accéder au fichier model3.json",
+    "モデルファイルにアクセスできません",
+    "No se pudo acceder al archivo del modelo",
+    "Impossible d’accéder au fichier du modèle",
 ];
+
+fn is_model_entry(name: &str) -> bool {
+    name.ends_with(".model3.json") || name.ends_with(".leaf2d.json")
+}
+
+fn is_leaf2d_entry(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".leaf2d.json"))
+}
+
+fn model_name_from_entry(entry: &str) -> String {
+    entry
+        .strip_suffix(".model3.json")
+        .or_else(|| entry.strip_suffix(".leaf2d.json"))
+        .unwrap_or(entry)
+        .to_owned()
+}
 
 const TOO_MANY_DIRECTORY_FILES: [&str; 5] = [
     "The model folder has more than 2048 files",
@@ -264,7 +282,7 @@ impl Registry {
                     "Le chemin du modèle doit être en UTF-8 valide",
                 ]))?
                 .to_owned(),
-            name: entry.trim_end_matches(".model3.json").to_owned(),
+            name: model_name_from_entry(&entry),
             entry,
             files: model.files.clone(),
             builtin: model
@@ -286,7 +304,7 @@ impl Registry {
         let directory = data_dir.join("models");
         fs::create_dir_all(&directory).map_err(|_| locale::text(CREATE_LIBRARY_FAILED))?;
         let mut errors = Vec::new();
-        for name in ["Haru", "Hiyori", "Mao"] {
+        for name in ["Haru", "Hiyori", "Mao", "Leafy"] {
             let destination = directory.join(format!("builtin-{name}"));
             if destination.exists() {
                 continue;
@@ -363,6 +381,13 @@ impl Registry {
             (Reverse(added), entry.file_name())
         });
         for entry in entries {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with('.'))
+            {
+                continue;
+            }
             if !entry
                 .file_type()
                 .map_err(|_| {
@@ -619,6 +644,245 @@ impl Registry {
         }
         super::vts::model_config(&model.entry).map(|config| config.map(|(_, value)| value))
     }
+
+    pub fn save_generated_leaf2d(
+        &self,
+        files: Vec<(String, Vec<u8>)>,
+        data_dir: &Path,
+    ) -> Result<ModelInfo, String> {
+        if files.is_empty() || files.len() > MAX_ENTRIES {
+            return Err(locale::text(TOO_MANY_RESOURCES).into());
+        }
+        let _disk = lock(&self.disk)?;
+        let destination = data_dir.join("models");
+        fs::create_dir_all(&destination).map_err(|_| locale::text(CREATE_LIBRARY_FAILED))?;
+        let destination = destination
+            .canonicalize()
+            .map_err(|_| locale::text(LIBRARY_INACCESSIBLE))?;
+        let staging = tempfile::Builder::new()
+            .prefix("leaf2d-")
+            .tempdir_in(&destination)
+            .map_err(|_| locale::text(CREATE_LIBRARY_FAILED))?;
+
+        let mut names = BTreeSet::new();
+        let mut total: u64 = 0;
+        for (resource, bytes) in files {
+            validate_resource(&resource)?;
+            if !names.insert(resource.to_lowercase()) {
+                return Err(locale::text(UNSAFE_RESOURCE_PATH).into());
+            }
+            let size = bytes.len() as u64;
+            if size > MAX_FILE_BYTES || size > MAX_TOTAL_BYTES - total {
+                return Err(locale::text(MODEL_TOO_LARGE).into());
+            }
+            total += size;
+            let target = staging.path().join(&resource);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|_| locale::text(CREATE_LIBRARY_FAILED))?;
+            }
+            fs::write(&target, &bytes).map_err(|_| locale::text(SAVE_PREVIEW_FAILED))?;
+        }
+        let model = validate_model(staging.path())?;
+        if !is_leaf2d_entry(&model.entry) {
+            return Err(locale::text([
+                "Generated model must contain a .leaf2d.json entry",
+                "生成的模型必须包含 .leaf2d.json 入口文件",
+                "生成されたモデルには .leaf2d.json ファイルが必要です",
+                "El modelo generado debe contener un archivo .leaf2d.json",
+                "Le modèle généré doit contenir un fichier .leaf2d.json",
+            ])
+            .into());
+        }
+        let _ = staging.keep();
+        self.register(model)
+    }
+
+    pub fn update_leaf2d_document(
+        &self,
+        id: &str,
+        json_bytes: &[u8],
+        data_dir: &Path,
+    ) -> Result<ModelInfo, String> {
+        if json_bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(locale::text(RESOURCE_TOO_LARGE).into());
+        }
+        let _disk = lock(&self.disk)?;
+        let existing = self.model(id, locale::text(MODEL_NOT_LOADED))?;
+        if !is_leaf2d_entry(&existing.entry) {
+            return Err(locale::text([
+                "Only Leaf2D models can be edited here",
+                "仅支持编辑 Leaf2D 角色",
+                "ここで編集できるのは Leaf2D キャラクターのみです",
+                "Solo se pueden editar modelos Leaf2D aquí",
+                "Seuls les modèles Leaf2D peuvent être modifiés ici",
+            ])
+            .into());
+        }
+        let directory = data_dir
+            .join("models")
+            .canonicalize()
+            .map_err(|_| locale::text(LIBRARY_INACCESSIBLE))?;
+        let relative = existing
+            .entry
+            .strip_prefix(&directory)
+            .map_err(|_| locale::text(INVALID_AVATAR_PATH))?;
+        let key = relative
+            .components()
+            .next()
+            .ok_or(locale::text(INVALID_AVATAR_PATH))?
+            .as_os_str();
+        if key.to_string_lossy().starts_with("builtin-") {
+            return Err(locale::text([
+                "Built-in avatars cannot be modified directly",
+                "内置角色不能直接修改",
+                "内蔵キャラクターは直接変更できません",
+                "Los avatares integrados no se pueden modificar directamente",
+                "Les avatars intégrés ne peuvent pas être modifiés directement",
+            ])
+            .into());
+        }
+        // Validate the proposed document before persisting over the existing entry.
+        let document: Value = serde_json::from_slice(json_bytes).map_err(|_| {
+            locale::text([
+                "The model file is not valid JSON",
+                "模型文件不是有效的 JSON",
+                "モデルファイルが有効な JSON ではありません",
+                "El archivo del modelo no es un JSON válido",
+                "Le fichier du modèle n’est pas un JSON valide",
+            ])
+        })?;
+        validate_leaf2d_document(&existing.root, &existing.entry, &document)?;
+        let mut staging = tempfile::NamedTempFile::new_in(&existing.root)
+            .map_err(|_| locale::text(SAVE_PREVIEW_FAILED))?;
+        staging
+            .write_all(json_bytes)
+            .map_err(|_| locale::text(SAVE_PREVIEW_FAILED))?;
+        staging
+            .persist(&existing.entry)
+            .map_err(|_| locale::text(SAVE_PREVIEW_FAILED))?;
+        let updated = validate_model(&existing.entry)?;
+        self.register(updated)
+    }
+
+    pub fn replace_leaf2d_model(
+        &self,
+        id: &str,
+        files: Vec<(String, Vec<u8>)>,
+        data_dir: &Path,
+    ) -> Result<ModelInfo, String> {
+        if files.is_empty() || files.len() > MAX_ENTRIES {
+            return Err(locale::text(TOO_MANY_RESOURCES).into());
+        }
+        let _disk = lock(&self.disk)?;
+        let existing = self.model(id, locale::text(MODEL_NOT_LOADED))?;
+        if !is_leaf2d_entry(&existing.entry) {
+            return Err(locale::text([
+                "Only Leaf2D models can be edited here",
+                "仅支持编辑 Leaf2D 角色",
+                "ここで編集できるのは Leaf2D キャラクターのみです",
+                "Solo se pueden editar modelos Leaf2D aquí",
+                "Seuls les modèles Leaf2D peuvent être modifiés ici",
+            ])
+            .into());
+        }
+        let directory = data_dir
+            .join("models")
+            .canonicalize()
+            .map_err(|_| locale::text(LIBRARY_INACCESSIBLE))?;
+        let relative = existing
+            .entry
+            .strip_prefix(&directory)
+            .map_err(|_| locale::text(INVALID_AVATAR_PATH))?;
+        let key = relative
+            .components()
+            .next()
+            .ok_or(locale::text(INVALID_AVATAR_PATH))?
+            .as_os_str();
+        if key.to_string_lossy().starts_with("builtin-") {
+            return Err(locale::text([
+                "Built-in avatars cannot be modified directly",
+                "内置角色不能直接修改",
+                "内蔵キャラクターは直接変更できません",
+                "Los avatares integrados no se pueden modificar directamente",
+                "Les avatars intégrés ne peuvent pas être modifiés directement",
+            ])
+            .into());
+        }
+        let target = directory.join(key);
+        if target
+            .canonicalize()
+            .map_err(|_| locale::text(INVALID_AVATAR_PATH))?
+            != target
+        {
+            return Err(locale::text(INVALID_AVATAR_PATH).into());
+        }
+
+        let staging = tempfile::Builder::new()
+            .prefix("leaf2d-edit-")
+            .tempdir_in(&directory)
+            .map_err(|_| locale::text(CREATE_LIBRARY_FAILED))?;
+
+        let mut names = BTreeSet::new();
+        let mut total: u64 = 0;
+        for (resource, bytes) in files {
+            validate_resource(&resource)?;
+            if !names.insert(resource.to_lowercase()) {
+                return Err(locale::text(UNSAFE_RESOURCE_PATH).into());
+            }
+            let size = bytes.len() as u64;
+            if size > MAX_FILE_BYTES || size > MAX_TOTAL_BYTES - total {
+                return Err(locale::text(MODEL_TOO_LARGE).into());
+            }
+            total += size;
+            let file_path = staging.path().join(&resource);
+            if let Some(parent) = file_path.parent() {
+                fs::create_dir_all(parent).map_err(|_| locale::text(CREATE_LIBRARY_FAILED))?;
+            }
+            fs::write(&file_path, &bytes).map_err(|_| locale::text(SAVE_PREVIEW_FAILED))?;
+        }
+        let validated = validate_model(staging.path())?;
+        if !is_leaf2d_entry(&validated.entry) {
+            return Err(locale::text([
+                "Generated model must contain a .leaf2d.json entry",
+                "生成的模型必须包含 .leaf2d.json 入口文件",
+                "生成されたモデルには .leaf2d.json ファイルが必要です",
+                "El modelo generado debe contener un archivo .leaf2d.json",
+                "Le modèle généré doit contenir un fichier .leaf2d.json",
+            ])
+            .into());
+        }
+
+        let backup = directory.join(format!(
+            ".leaf2d-bak-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let staged_path = staging.keep();
+        fs::rename(&target, &backup).map_err(|_| {
+            let _ = fs::remove_dir_all(&staged_path);
+            locale::text(SAVE_PREVIEW_FAILED)
+        })?;
+        if fs::rename(&staged_path, &target).is_err() {
+            let _ = fs::rename(&backup, &target);
+            let _ = fs::remove_dir_all(&staged_path);
+            return Err(locale::text(SAVE_PREVIEW_FAILED).into());
+        }
+        let _ = fs::remove_dir_all(&backup);
+        if let Ok(preview) = self.preview_path(id, data_dir) {
+            let _ = fs::remove_file(preview);
+        }
+        let updated = validate_model(&target)?;
+        lock(&self.state)?
+            .models
+            .retain(|_, model| !model.entry.starts_with(&target));
+        self.register(updated)
+    }
+}
+
+pub fn validate_leaf2d_resource_path(resource: &str) -> Result<(), String> {
+    validate_resource(resource)
 }
 
 fn copy_model(source: &Model, destination: &Path) -> Result<Model, String> {
@@ -847,14 +1111,14 @@ fn find_entry(path: &Path) -> Result<PathBuf, String> {
         if !path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(".model3.json"))
+            .is_some_and(is_model_entry)
         {
             return Err(locale::text([
-                "Choose a .model3.json file or a model folder",
-                "请选择 .model3.json 文件或模型目录",
-                ".model3.json ファイルまたはモデルフォルダーを選択してください",
-                "Elige un archivo .model3.json o una carpeta de modelo",
-                "Choisissez un fichier .model3.json ou un dossier de modèle",
+                "Choose a .model3.json, .leaf2d.json file or a model folder",
+                "请选择 .model3.json、.leaf2d.json 文件或模型目录",
+                ".model3.json・.leaf2d.json ファイルまたはモデルフォルダーを選択してください",
+                "Elige un archivo .model3.json, .leaf2d.json o una carpeta de modelo",
+                "Choisissez un fichier .model3.json, .leaf2d.json ou un dossier de modèle",
             ])
             .into());
         }
@@ -912,19 +1176,14 @@ fn find_entry(path: &Path) -> Result<PathBuf, String> {
             }
             if kind.is_dir() {
                 pending.push((entry.path(), depth + 1));
-            } else if kind.is_file()
-                && entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.ends_with(".model3.json"))
-            {
+            } else if kind.is_file() && entry.file_name().to_str().is_some_and(is_model_entry) {
                 if found.is_some() {
                     return Err(locale::text([
-                        "The folder contains several models. Choose the .model3.json you want directly",
-                        "目录包含多个模型，请直接选择需要的 .model3.json",
-                        "フォルダーに複数のモデルがあります。使いたい .model3.json を直接選択してください",
-                        "La carpeta contiene varios modelos. Elige directamente el .model3.json que quieras",
-                        "Le dossier contient plusieurs modèles. Choisissez directement le .model3.json voulu",
+                        "The folder contains several models. Choose the model file you want directly",
+                        "目录包含多个模型，请直接选择需要的模型入口文件",
+                        "フォルダーに複数のモデルがあります。使いたいモデルファイルを直接選択してください",
+                        "La carpeta contiene varios modelos. Elige directamente el archivo de modelo que quieras",
+                        "Le dossier contient plusieurs modèles. Choisissez directement le fichier du modèle voulu",
                     ]).into());
                 }
                 found = Some(entry.path());
@@ -934,11 +1193,11 @@ fn find_entry(path: &Path) -> Result<PathBuf, String> {
     found
         .ok_or_else(|| {
             locale::text([
-                "No .model3.json file found",
-                "未找到 .model3.json 模型入口",
-                ".model3.json ファイルが見つかりません",
-                "No se encontró ningún archivo .model3.json",
-                "Aucun fichier .model3.json trouvé",
+                "No .model3.json or .leaf2d.json file found",
+                "未找到 .model3.json 或 .leaf2d.json 模型入口",
+                ".model3.json または .leaf2d.json ファイルが見つかりません",
+                "No se encontró ningún archivo .model3.json o .leaf2d.json",
+                "Aucun fichier .model3.json ou .leaf2d.json trouvé",
             ])
             .to_owned()
         })?
@@ -946,28 +1205,201 @@ fn find_entry(path: &Path) -> Result<PathBuf, String> {
         .map_err(|_| locale::text(ENTRY_INACCESSIBLE).into())
 }
 
+fn validate_leaf2d_document(
+    root: &Path,
+    entry: &Path,
+    document: &Value,
+) -> Result<(BTreeSet<String>, Option<String>, u64), String> {
+    if document.get("Version").and_then(Value::as_u64) != Some(1) {
+        return Err(locale::text([
+            "Unsupported Leaf2D model version",
+            "不支持的 Leaf2D 模型版本",
+            "未対応の Leaf2D モデルバージョンです",
+            "Versión de modelo Leaf2D no compatible",
+            "Version du modèle Leaf2D non prise en charge",
+        ])
+        .into());
+    }
+    let name_ok = document
+        .get("Name")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let canvas_ok = document
+        .get("Canvas")
+        .and_then(Value::as_object)
+        .is_some_and(|c| {
+            c.get("Width")
+                .and_then(Value::as_f64)
+                .is_some_and(|w| w.is_finite() && w > 0.0)
+                && c.get("Height")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|h| h.is_finite() && h > 0.0)
+        });
+    let layers = document
+        .get("Layers")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty());
+    let rig_ok = document
+        .get("Rig")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("Head"))
+        .and_then(Value::as_object)
+        .is_some();
+    if !name_ok || !canvas_ok || layers.is_none() || !rig_ok {
+        return Err(locale::text([
+            "The leaf2d.json model structure is invalid",
+            "leaf2d.json 模型结构无效",
+            "leaf2d.json モデルの構造が無効です",
+            "La estructura del modelo leaf2d.json no es válida",
+            "La structure du modèle leaf2d.json est invalide",
+        ])
+        .into());
+    }
+
+    let mut resources = BTreeSet::new();
+    let mut add = |value: Option<&Value>| -> Result<(), String> {
+        let resource = value.and_then(Value::as_str).ok_or(locale::text([
+            "The leaf2d.json file has an invalid file reference",
+            "leaf2d.json 包含无效资源引用",
+            "leaf2d.json ファイルに無効なファイル参照があります",
+            "El archivo leaf2d.json contiene una referencia de archivo no válida",
+            "Le fichier leaf2d.json contient une référence de fichier invalide",
+        ]))?;
+        validate_resource(resource)?;
+        resources.insert(resource.to_owned());
+        if resources.len() > MAX_ENTRIES {
+            return Err(locale::text(TOO_MANY_RESOURCES).into());
+        }
+        Ok(())
+    };
+
+    for layer in layers.unwrap() {
+        add(layer.get("File"))?;
+    }
+    if let Some(reference) = document.get("Reference").and_then(Value::as_object) {
+        if let Some(file) = reference.get("File") {
+            add(Some(file))?;
+        }
+    }
+    let mut explicit_icon = None;
+    if let Some(refs) = document.get("FileReferences").and_then(Value::as_object) {
+        if let Some(icon) = refs.get("Icon") {
+            add(Some(icon))?;
+            explicit_icon = icon.as_str().map(str::to_owned);
+        }
+        if let Some(display) = refs.get("DisplayInfo") {
+            add(Some(display))?;
+        }
+        if let Some(expressions) = refs.get("Expressions") {
+            for expression in expressions.as_array().ok_or(locale::text([
+                "Invalid expression references in the model",
+                "模型表情引用无效",
+                "モデルの表情の参照が無効です",
+                "Referencias de expresiones del modelo no válidas",
+                "Références d’expressions du modèle invalides",
+            ]))? {
+                add(expression.get("File"))?;
+            }
+        }
+        if let Some(groups) = refs.get("Motions") {
+            for motions in groups
+                .as_object()
+                .ok_or(locale::text([
+                    "Invalid motion references in the model",
+                    "模型动作引用无效",
+                    "モデルのモーションの参照が無効です",
+                    "Referencias de animaciones del modelo no válidas",
+                    "Références d’animations du modèle invalides",
+                ]))?
+                .values()
+            {
+                for motion in motions.as_array().ok_or(locale::text([
+                    "Invalid motion list in the model",
+                    "模型动作列表无效",
+                    "モデルのモーション一覧が無効です",
+                    "Lista de animaciones del modelo no válida",
+                    "Liste d’animations du modèle invalide",
+                ]))? {
+                    add(motion.get("File"))?;
+                    if let Some(sound) = motion.get("Sound") {
+                        add(Some(sound))?;
+                    }
+                }
+            }
+        }
+    }
+
+    resources.insert(
+        entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(locale::text(ENTRY_INACCESSIBLE))?
+            .to_owned(),
+    );
+    let icon = explicit_icon.or_else(|| find_icon(root, entry, &resources));
+    if let Some(icon) = &icon {
+        resources.insert(icon.clone());
+    }
+    if resources.len() > MAX_ENTRIES {
+        return Err(locale::text(TOO_MANY_RESOURCES).into());
+    }
+    let mut total = 0;
+    for resource in &resources {
+        let file = checked_resource(root, resource)?;
+        total += fs::metadata(file)
+            .map_err(|_| locale::text(CHECK_RESOURCE_FAILED))?
+            .len();
+        if total > MAX_TOTAL_BYTES {
+            return Err(locale::text(MODEL_TOO_LARGE).into());
+        }
+    }
+    Ok((resources, icon, total))
+}
+
 fn validate_model(path: &Path) -> Result<Model, String> {
     let entry = find_entry(path)?;
     let root = entry
         .parent()
         .ok_or(locale::text([
-            "The model3.json file has no valid folder",
+            "The model entry file has no valid folder",
             "模型入口没有有效目录",
-            "model3.json ファイルのフォルダーが無効です",
-            "El archivo model3.json no tiene una carpeta válida",
-            "Le fichier model3.json n’a pas de dossier valide",
+            "モデルファイルのフォルダーが無効です",
+            "El archivo del modelo no tiene una carpeta válida",
+            "Le fichier du modèle n’a pas de dossier valide",
         ]))?
         .to_owned();
     let document: Value =
         serde_json::from_slice(&read_bounded(&entry, MAX_FILE_BYTES)?).map_err(|_| {
             locale::text([
-                "The model3.json file is not valid JSON",
+                "The model entry file is not valid JSON",
                 "模型入口不是有效的 JSON",
-                "model3.json ファイルが有効な JSON ではありません",
-                "El archivo model3.json no es un JSON válido",
-                "Le fichier model3.json n’est pas un JSON valide",
+                "モデルファイルが有効な JSON ではありません",
+                "El archivo del modelo no es un JSON válido",
+                "Le fichier du modèle n’est pas un JSON valide",
             ])
         })?;
+    if is_leaf2d_entry(&entry) {
+        let (mut resources, icon, total) = validate_leaf2d_document(&root, &entry, &document)?;
+        let (config, vts_warning) = match super::vts::model_config(&entry) {
+            Ok(config) => (config.map(|(_, value)| value), None),
+            Err(warning) => (None, Some(warning)),
+        };
+        let mut extras = discover_model_resources(&root, config.as_ref(), &mut resources, total);
+        extras.warnings.extend(vts_warning.iter().cloned());
+        let vts_resources = (config.is_some()
+            || !extras.expressions.is_empty()
+            || !extras.motions.is_empty()
+            || !extras.warnings.is_empty())
+        .then_some(extras);
+        return Ok(Model {
+            root,
+            entry,
+            files: resources.into_iter().collect(),
+            icon,
+            vts_warning,
+            vts_resources,
+        });
+    }
     if document.get("Version").and_then(Value::as_u64) != Some(3) {
         return Err(locale::text([
             "Only Cubism 3/4/5 model3.json models are supported",
@@ -1483,11 +1915,7 @@ fn valid_vts_resource(data: &Value, expression: bool) -> bool {
 }
 
 fn find_icon(root: &Path, entry: &Path, resources: &BTreeSet<String>) -> Option<String> {
-    let model_name = entry
-        .file_name()?
-        .to_str()?
-        .trim_end_matches(".model3.json")
-        .to_lowercase();
+    let model_name = model_name_from_entry(entry.file_name()?.to_str()?).to_lowercase();
     let names = [
         "icon".to_owned(),
         format!("ico_{model_name}"),
@@ -2248,7 +2676,7 @@ mod tests {
                 .iter()
                 .map(|model| model.name.as_str())
                 .collect::<BTreeSet<_>>(),
-            BTreeSet::from(["Haru", "Hiyori", "Mao"])
+            BTreeSet::from(["Haru", "Hiyori", "Mao", "Leafy"])
         );
         for model in &library.models {
             assert!(model.builtin);
@@ -2274,7 +2702,7 @@ mod tests {
         fs::write(entry, &edited).unwrap();
         let repeated = registry.list_with_builtins(data.path(), &bundled).unwrap();
         assert!(repeated.errors.is_empty());
-        assert_eq!(repeated.models.len(), 3);
+        assert_eq!(repeated.models.len(), 4);
         assert!(repeated.models.iter().any(|model| model.id == haru.id));
 
         let source = tempfile::tempdir().unwrap();
@@ -2283,7 +2711,7 @@ mod tests {
         let restarted = Registry::default();
         let library = restarted.list_with_builtins(data.path(), &bundled).unwrap();
         assert!(library.errors.is_empty());
-        assert_eq!(library.models.len(), 4);
+        assert_eq!(library.models.len(), 5);
         assert_eq!(library.models[0].path, imported.path);
         let restored_haru = library
             .models
@@ -2302,12 +2730,12 @@ mod tests {
         fs::remove_dir_all(data.path().join("models/builtin-Mao")).unwrap();
         let missing = data.path().join("missing-bundle");
         let library = restarted.list_with_builtins(data.path(), &missing).unwrap();
-        assert_eq!(library.models.len(), 3);
+        assert_eq!(library.models.len(), 4);
         assert_eq!(library.errors.len(), 1);
         assert!(library.errors[0].contains("Mao"));
         let restored = restarted.list_with_builtins(data.path(), &bundled).unwrap();
         assert!(restored.errors.is_empty());
-        assert_eq!(restored.models.len(), 4);
+        assert_eq!(restored.models.len(), 5);
     }
 
     #[test]
@@ -2723,5 +3151,153 @@ mod tests {
         }
         // Failed copies leave only the successful one behind.
         assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn saves_validates_updates_and_rejects_unsafe_leaf2d_models() {
+        let data = tempfile::tempdir().unwrap();
+        let registry = Registry::default();
+        let doc = serde_json::json!({
+            "Version": 1,
+            "Name": "Mori",
+            "Canvas": { "Width": 512, "Height": 512 },
+            "Layers": [{
+                "Id": "head",
+                "Name": "Head",
+                "File": "layers/head.png",
+                "Scale": 1.0,
+                "Rotation": 0.0,
+                "Anchor": [256.0, 256.0],
+                "Position": [256.0, 256.0],
+                "Bone": "head",
+                "Role": "head"
+            }],
+            "Rig": {
+                "Waist": { "Layer": "head", "Point": [256.0, 450.0] },
+                "Neck": { "Layer": "head", "Point": [256.0, 320.0] },
+                "Head": {
+                    "Layer": "head",
+                    "Sphere": { "Center": [256.0, 240.0], "Radius": [120.0, 120.0] },
+                    "NeckFade": [300.0, 340.0],
+                    "EyeL": { "Center": [210.0, 240.0], "Radius": [24.0, 18.0] },
+                    "EyeR": { "Center": [302.0, 240.0], "Radius": [24.0, 18.0] },
+                    "Mouth": { "Center": [256.0, 290.0], "Radius": [20.0, 12.0] }
+                }
+            },
+            "FileReferences": {
+                "Icon": "icon.png",
+                "Expressions": [{ "Name": "Smile", "File": "expressions/Smile.exp3.json" }]
+            }
+        });
+        let exp = br#"{"Type":"Live2D Expression","Parameters":[{"Id":"ParamCheek","Value":1,"Blend":"Overwrite"}]}"#;
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x01\0\0\0\x01\0";
+
+        // Rejects path traversal in generated file list.
+        assert!(registry
+            .save_generated_leaf2d(
+                vec![
+                    ("../escape.png".into(), png.to_vec()),
+                    ("Mori.leaf2d.json".into(), serde_json::to_vec(&doc).unwrap()),
+                ],
+                data.path()
+            )
+            .is_err());
+
+        // Saves and registers a valid generated Leaf2D model.
+        let saved = registry
+            .save_generated_leaf2d(
+                vec![
+                    ("Mori.leaf2d.json".into(), serde_json::to_vec(&doc).unwrap()),
+                    ("layers/head.png".into(), png.to_vec()),
+                    ("icon.png".into(), png.to_vec()),
+                    ("expressions/Smile.exp3.json".into(), exp.to_vec()),
+                ],
+                data.path(),
+            )
+            .unwrap();
+        assert_eq!(saved.name, "Mori");
+        assert_eq!(saved.entry, "Mori.leaf2d.json");
+        assert!(!saved.builtin);
+        assert_eq!(registry.read(&saved.id, "layers/head.png").unwrap(), png);
+        assert_eq!(registry.read_preview(&saved.id, data.path()).unwrap(), png);
+
+        // Updating custom Leaf2D document persists cleanly, while invalid JSON is rejected.
+        assert!(registry
+            .update_leaf2d_document(&saved.id, b"{broken", data.path())
+            .is_err());
+        let mut edited = doc.clone();
+        edited["Name"] = serde_json::json!("Mori Edited");
+        let updated = registry
+            .update_leaf2d_document(
+                &saved.id,
+                &serde_json::to_vec(&edited).unwrap(),
+                data.path(),
+            )
+            .unwrap();
+        assert_eq!(updated.id, saved.id);
+        let reloaded = fs::read_to_string(&updated.path).unwrap();
+        assert!(reloaded.contains("Mori Edited"));
+
+        // Replacing a custom Leaf2D model atomically updates both layers and document.
+        let mut expanded = edited.clone();
+        expanded["Layers"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "Id": "bangs",
+                "Name": "Bangs",
+                "File": "layers/bangs.png",
+                "Scale": 1.0,
+                "Rotation": 0.0,
+                "Anchor": [256.0, 256.0],
+                "Position": [256.0, 256.0],
+                "Bone": "head",
+                "Role": "bangs"
+            }));
+        let replaced = registry
+            .replace_leaf2d_model(
+                &updated.id,
+                vec![
+                    (
+                        "Mori.leaf2d.json".into(),
+                        serde_json::to_vec(&expanded).unwrap(),
+                    ),
+                    ("layers/head.png".into(), png.to_vec()),
+                    ("layers/bangs.png".into(), png.to_vec()),
+                    ("icon.png".into(), png.to_vec()),
+                    ("expressions/Smile.exp3.json".into(), exp.to_vec()),
+                ],
+                data.path(),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.read(&replaced.id, "layers/bangs.png").unwrap(),
+            png
+        );
+
+        // Builtin Leafy cannot be modified via update_leaf2d_document or replace_leaf2d_model.
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vendor/models");
+        let lib = registry.list_with_builtins(data.path(), &bundled).unwrap();
+        let leafy = lib.models.iter().find(|m| m.name == "Leafy").unwrap();
+        assert!(registry
+            .update_leaf2d_document(
+                &leafy.id,
+                &serde_json::to_vec(&edited).unwrap(),
+                data.path()
+            )
+            .is_err());
+        assert!(registry
+            .replace_leaf2d_model(
+                &leafy.id,
+                vec![
+                    (
+                        "Mori.leaf2d.json".into(),
+                        serde_json::to_vec(&edited).unwrap()
+                    ),
+                    ("layers/head.png".into(), png.to_vec()),
+                ],
+                data.path(),
+            )
+            .is_err());
     }
 }

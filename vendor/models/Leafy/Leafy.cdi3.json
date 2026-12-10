@@ -1,0 +1,168 @@
+{
+  "Version": 3,
+  "ParameterGroups": [
+    {
+      "Id": "Head",
+      "GroupId": "",
+      "Name": "Head"
+    },
+    {
+      "Id": "Eyes",
+      "GroupId": "",
+      "Name": "Eyes"
+    },
+    {
+      "Id": "Brows",
+      "GroupId": "",
+      "Name": "Eyebrows"
+    },
+    {
+      "Id": "Mouth",
+      "GroupId": "",
+      "Name": "Mouth"
+    },
+    {
+      "Id": "Face",
+      "GroupId": "",
+      "Name": "Face"
+    },
+    {
+      "Id": "Body",
+      "GroupId": "",
+      "Name": "Body"
+    },
+    {
+      "Id": "Physics",
+      "GroupId": "",
+      "Name": "Physics"
+    }
+  ],
+  "Parameters": [
+    {
+      "Id": "ParamAngleX",
+      "GroupId": "Head",
+      "Name": "Head X"
+    },
+    {
+      "Id": "ParamAngleY",
+      "GroupId": "Head",
+      "Name": "Head Y"
+    },
+    {
+      "Id": "ParamAngleZ",
+      "GroupId": "Head",
+      "Name": "Head Z"
+    },
+    {
+      "Id": "ParamEyeLOpen",
+      "GroupId": "Eyes",
+      "Name": "Left Eye Open"
+    },
+    {
+      "Id": "ParamEyeROpen",
+      "GroupId": "Eyes",
+      "Name": "Right Eye Open"
+    },
+    {
+      "Id": "ParamEyeLSmile",
+      "GroupId": "Eyes",
+      "Name": "Left Eye Smile"
+    },
+    {
+      "Id": "ParamEyeRSmile",
+      "GroupId": "Eyes",
+      "Name": "Right Eye Smile"
+    },
+    {
+      "Id": "ParamEyeBallX",
+      "GroupId": "Eyes",
+      "Name": "Eyeball X"
+    },
+    {
+      "Id": "ParamEyeBallY",
+      "GroupId": "Eyes",
+      "Name": "Eyeball Y"
+    },
+    {
+      "Id": "ParamBrowLY",
+      "GroupId": "Brows",
+      "Name": "Left Brow Y"
+    },
+    {
+      "Id": "ParamBrowRY",
+      "GroupId": "Brows",
+      "Name": "Right Brow Y"
+    },
+    {
+      "Id": "ParamMouthOpenY",
+      "GroupId": "Mouth",
+      "Name": "Mouth Open"
+    },
+    {
+      "Id": "ParamMouthForm",
+      "GroupId": "Mouth",
+      "Name": "Mouth Smile"
+    },
+    {
+      "Id": "ParamMouthX",
+      "GroupId": "Mouth",
+      "Name": "Mouth X"
+    },
+    {
+      "Id": "ParamCheek",
+      "GroupId": "Face",
+      "Name": "Cheek Blush"
+    },
+    {
+      "Id": "ParamBodyAngleX",
+      "GroupId": "Body",
+      "Name": "Body X"
+    },
+    {
+      "Id": "ParamBodyAngleY",
+      "GroupId": "Body",
+      "Name": "Body Y"
+    },
+    {
+      "Id": "ParamBodyAngleZ",
+      "GroupId": "Body",
+      "Name": "Body Z"
+    },
+    {
+      "Id": "ParamBreath",
+      "GroupId": "Body",
+      "Name": "Breath"
+    },
+    {
+      "Id": "ParamArmLA",
+      "GroupId": "Body",
+      "Name": "Left Arm"
+    },
+    {
+      "Id": "ParamArmRA",
+      "GroupId": "Body",
+      "Name": "Right Arm"
+    },
+    {
+      "Id": "ParamHairFront",
+      "GroupId": "Physics",
+      "Name": "Bangs Sway"
+    },
+    {
+      "Id": "ParamHairSide",
+      "GroupId": "Physics",
+      "Name": "Side Hair Sway"
+    },
+    {
+      "Id": "ParamHairBack",
+      "GroupId": "Physics",
+      "Name": "Twin-Tails Sway"
+    },
+    {
+      "Id": "ParamBustY",
+      "GroupId": "Physics",
+      "Name": "Cardigan & Ribbon Sway"
+    }
+  ],
+  "Parts": []
+}
