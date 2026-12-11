@@ -10,7 +10,7 @@ import {
   type Leaf2DRigSpec,
   type Vec2,
 } from './leaf2d';
-import { defaults, FaceMapper, type Face, type Mapping } from './state';
+import { defaults, FaceMapper, type Face, type Mapping, type Settings } from './state';
 import type { LiveTrackingSample } from './studio';
 import { t } from './i18n';
 
@@ -91,6 +91,8 @@ export function Live2DStudioCanvas({
   driveMode,
   manualParams,
   readLiveTracking,
+  draftNeutral,
+  targetModelPath,
   wireframe,
   showRig,
   backdrop,
@@ -115,6 +117,8 @@ export function Live2DStudioCanvas({
   driveMode: StudioDriveMode;
   manualParams: StudioManualParams;
   readLiveTracking?: () => LiveTrackingSample | null;
+  draftNeutral?: Settings['neutral'];
+  targetModelPath?: string | null;
   wireframe: boolean;
   showRig: boolean;
   backdrop: StudioBackdrop;
@@ -149,6 +153,8 @@ export function Live2DStudioCanvas({
     driveMode,
     manualParams,
     readLiveTracking,
+    draftNeutral,
+    targetModelPath,
     talkSim,
     showcaseMode,
     autoBlink,
@@ -163,6 +169,8 @@ export function Live2DStudioCanvas({
     driveMode,
     manualParams,
     readLiveTracking,
+    draftNeutral,
+    targetModelPath,
     talkSim,
     showcaseMode,
     autoBlink,
@@ -443,26 +451,45 @@ export function Live2DStudioCanvas({
               const sample = st.readLiveTracking?.();
               const activeTrack =
                 sample && (sample.tracking === 'running' || sample.tracking === 'paused');
-              if (!wasTracking || (sample && sample.settings.neutral !== lastNeutral)) {
+              const activeAudioOnly =
+                sample && !activeTrack && sample.audioActive && sample.face != null;
+              const targetProfile =
+                sample && st.targetModelPath
+                  ? st.targetModelPath === sample.settings.modelPath
+                    ? sample.settings
+                    : sample.settings.profiles[st.targetModelPath]
+                  : undefined;
+              const effectiveNeutral =
+                st.draftNeutral !== undefined
+                  ? st.draftNeutral
+                  : targetProfile
+                    ? targetProfile.neutral
+                    : (sample?.settings.neutral ?? null);
+              if (!wasTracking || effectiveNeutral !== lastNeutral) {
                 faceMapper.reset();
-                lastNeutral = sample?.settings.neutral ?? null;
+                lastNeutral = effectiveNeutral;
                 wasTracking = true;
               }
-              if (activeTrack) {
-                const mapSettings = Object.assign({}, sample.settings, {
-                  mappings: EMPTY_STUDIO_MAPPINGS,
-                });
+              if (activeTrack || activeAudioOnly) {
+                const mapSettings: Settings = {
+                  ...sample.settings,
+                  neutral: effectiveNeutral,
+                  eyeClosedLeft: targetProfile ? targetProfile.eyeClosedLeft : null,
+                  eyeClosedRight: targetProfile ? targetProfile.eyeClosedRight : null,
+                  autoBlink: st.autoBlink,
+                  mappings: targetProfile?.mappings ?? EMPTY_STUDIO_MAPPINGS,
+                };
                 const mapped = faceMapper.map(
                   sample.face,
                   loadedModel.parameters,
                   mapSettings,
                   dt / 1000,
-                  sample.trackingFace,
+                  activeTrack ? sample.trackingFace : null,
                 );
                 Object.assign(values, mapped);
-                trackingLost = sample.trackingLost;
+                trackingLost = activeTrack ? sample.trackingLost : false;
                 // Only use auto-blink while waiting for a face; real eye tracking drives blinks when detected.
-                allowAutoBlink = st.autoBlink && !sample.detected;
+                allowAutoBlink = st.autoBlink && !(activeTrack && sample.detected);
               } else {
                 allowAutoBlink = st.autoBlink;
               }

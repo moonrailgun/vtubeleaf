@@ -63,6 +63,7 @@ import {
   inferLayerRole,
   reprocessLayerImage,
   resplitBackHairForPackage,
+  resplitFrontHairForPackage,
   syncLeaf2DPackage,
   uint8ToBase64,
   type AutoRigLayerInput,
@@ -86,7 +87,7 @@ import {
 } from './Live2DStudioCanvas';
 import type { ModelInfo } from './renderer';
 import type { Settings } from './state';
-import type { LiveTrackingSample } from './studio';
+import type { FaceDetectionState, LiveTrackingSample } from './studio';
 import { t, type Key as MessageKey } from './i18n';
 
 type PickedImageFile = {
@@ -116,6 +117,7 @@ type RawLayerSource = {
   removeBackground: boolean;
   tolerance: number;
   hadNativeAlpha?: boolean;
+  mattingGroup?: 'backHair' | 'frontHair';
 };
 
 type SourceMode = 'generate' | 'single' | 'layers';
@@ -165,36 +167,33 @@ const ROLE_OPTIONS: { value: Leaf2DLayerRole; labelKey: MessageKey }[] = [
   { value: 'custom', labelKey: 'aiAvatar.roleCustom' },
 ];
 
-const PROMPT_PRESETS: { id: string; labelKey: MessageKey; name: string; prompt: string }[] = [
-  {
-    id: 'forest',
-    labelKey: 'aiAvatar.presetForest',
-    name: 'Mori',
-    prompt:
-      'Adorable anime VTuber girl with chestnut-brown twin-tails tied with green leaf ribbons, emerald eyes, pastel sage knit cardigan over a cream blouse with a rose ribbon bow, warm gentle smile',
-  },
-  {
-    id: 'catgirl',
-    labelKey: 'aiAvatar.presetCatgirl',
-    name: 'Neko',
-    prompt:
-      'Cute anime VTuber catgirl with fluffy silver-white bob hair and soft cat ears, starry lavender eyes, cozy oversized midnight-blue hoodie with pastel pink drawstrings, playful sweet closed smile',
-  },
-  {
-    id: 'sakura',
-    labelKey: 'aiAvatar.presetSakura',
-    name: 'Sakura',
-    prompt:
-      'Cheerful anime VTuber girl with soft sakura-pink medium layered hair and small blossom hairclips, bright amber-gold eyes, crisp ivory sailor collar cardigan with ribbon tie, gentle smile',
-  },
-  {
-    id: 'cyber',
-    labelKey: 'aiAvatar.presetCyber',
-    name: 'Nova',
-    prompt:
-      'Stylish anime VTuber streamer with sleek cyan-to-violet gradient hair, glowing headset hairpins, bright turquoise eyes, minimalist white techwear jacket over dark turtleneck, confident smile',
-  },
-];
+const PROMPT_PRESETS: { id: string; labelKey: MessageKey; name: string; promptKey: MessageKey }[] =
+  [
+    {
+      id: 'forest',
+      labelKey: 'aiAvatar.presetForest',
+      name: 'Mori',
+      promptKey: 'aiAvatar.presetForestPrompt',
+    },
+    {
+      id: 'catgirl',
+      labelKey: 'aiAvatar.presetCatgirl',
+      name: 'Neko',
+      promptKey: 'aiAvatar.presetCatgirlPrompt',
+    },
+    {
+      id: 'sakura',
+      labelKey: 'aiAvatar.presetSakura',
+      name: 'Sakura',
+      promptKey: 'aiAvatar.presetSakuraPrompt',
+    },
+    {
+      id: 'cyber',
+      labelKey: 'aiAvatar.presetCyber',
+      name: 'Nova',
+      promptKey: 'aiAvatar.presetCyberPrompt',
+    },
+  ];
 
 const STYLE_OPTIONS: { id: string; labelKey: MessageKey; prompt: string }[] = [
   {
@@ -359,19 +358,24 @@ export type Live2DStudioProps = {
   onUpdateSetting: <K extends keyof Settings>(key: K, value: Settings[K]) => void;
   initialModel?: ModelInfo | null;
   onLoadExistingModel: (entry: ModelInfo) => Promise<Leaf2DPackage>;
-  onSaveNew: (pkg: Leaf2DPackage) => Promise<void>;
-  onReplaceExisting: (id: string, pkg: Leaf2DPackage) => Promise<void>;
+  onSaveNew: (pkg: Leaf2DPackage) => Promise<boolean>;
+  onReplaceExisting: (id: string, pkg: Leaf2DPackage) => Promise<boolean>;
   onExportZip: (pkg: Leaf2DPackage) => Promise<boolean>;
   onRegisterDropHandler?: (handler: ((paths: string[]) => void) | null) => void;
   trackingState?: 'stopped' | 'starting' | 'running' | 'paused';
   faceStatus?: string;
+  faceDetectionState?: FaceDetectionState;
   calibrating?: 'neutral' | 'eyes' | null;
   trackingReady?: boolean;
   trackingError?: string;
-  onStartTracking?: () => Promise<void>;
-  onStopTracking?: () => Promise<void>;
+  onStartTracking?: () => Promise<number>;
+  onStopTracking?: (sessionId?: number) => Promise<void>;
   onResumeTracking?: () => void;
-  onCalibrateNeutral?: () => void;
+  onCalibrateNeutral?: (
+    targetModelPath: string | null,
+    onStatus?: (message: string, isError?: boolean) => void,
+    onResult?: (neutral: NonNullable<Settings['neutral']>) => void,
+  ) => void;
   readLiveTracking?: () => LiveTrackingSample | null;
 };
 
@@ -388,6 +392,7 @@ export function Live2DStudio({
   onRegisterDropHandler,
   trackingState = 'stopped',
   faceStatus = '',
+  faceDetectionState = 'idle',
   calibrating = null,
   trackingReady = true,
   trackingError = '',
@@ -406,7 +411,7 @@ export function Live2DStudio({
 
   // Authoring form state.
   const [modelName, setModelName] = useState('Mori');
-  const [prompt, setPrompt] = useState(PROMPT_PRESETS[0].prompt);
+  const [prompt, setPrompt] = useState(() => t(PROMPT_PRESETS[0].promptKey));
   const [styleId, setStyleId] = useState(STYLE_OPTIONS[0].id);
   const [layeredSplit, setLayeredSplit] = useState(true);
   const [autoRemoveBg, setAutoRemoveBg] = useState(true);
@@ -467,11 +472,33 @@ export function Live2DStudio({
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
   const [statusToast, setStatusToast] = useState('');
+  const [draftNeutral, setDraftNeutral] = useState<Settings['neutral'] | undefined>(undefined);
+  const [calibrationFeedback, setCalibrationFeedback] = useState<{
+    message: string;
+    error: boolean;
+  } | null>(null);
   const opIdRef = useRef(0);
+  const projectGenRef = useRef(0);
+  const docRevisionRef = useRef(0);
   const stagedUrlsRef = useRef<Set<string>>(new Set());
-  const autoStartedTrackingRef = useRef(false);
+  const ownedTrackingSessionRef = useRef(0);
+  const autoStartTokenRef = useRef(0);
   const onStopTrackingRef = useRef(onStopTracking);
   onStopTrackingRef.current = onStopTracking;
+  const pkgRef = useRef(pkg);
+  pkgRef.current = pkg;
+  const docRef = useRef(doc);
+  docRef.current = doc;
+  const modelNameRef = useRef(modelName);
+  modelNameRef.current = modelName;
+  const selectedLayerIdRef = useRef(selectedLayerId);
+  selectedLayerIdRef.current = selectedLayerId;
+  const driveModeRef = useRef(driveMode);
+  driveModeRef.current = driveMode;
+  const openRef = useRef(open);
+  openRef.current = open;
+  const statusToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const calibrationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const singleInputRef = useRef<HTMLInputElement>(null);
   const layersInputRef = useRef<HTMLInputElement>(null);
@@ -545,13 +572,20 @@ export function Live2DStudio({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialModel]);
 
-  // Escape key ALWAYS exits studio cleanly (unless typing in an input or actively writing to disk).
+  // Escape key exits studio cleanly unless a popover/select, text input, or save is active.
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || saving) return;
+      if (e.key !== 'Escape' || saving || e.defaultPrevented) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (
+        document.querySelector(
+          '[data-radix-popper-content-wrapper], [role="menu"][data-state="open"], [role="listbox"][data-state="open"]',
+        )
+      ) {
+        return;
+      }
       opIdRef.current += 1;
       setBusyStep(0);
       setBusyLabel('');
@@ -561,14 +595,25 @@ export function Live2DStudio({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, saving, onClose]);
 
-  // Clean up all created preview object URLs & any auto-started tracking session on unmount.
+  // Release any Studio-owned tracking session whenever the Studio closes.
+  useEffect(() => {
+    if (!open) {
+      releaseAutoTracking();
+    }
+  }, [open]);
+
+  // Clean up all created preview object URLs, timers & any Studio-owned tracking session on unmount.
   useEffect(() => {
     const urls = stagedUrlsRef.current;
     return () => {
-      if (autoStartedTrackingRef.current) {
-        autoStartedTrackingRef.current = false;
-        void onStopTrackingRef.current?.().catch(() => {});
+      autoStartTokenRef.current += 1;
+      const sid = ownedTrackingSessionRef.current;
+      if (sid > 0) {
+        ownedTrackingSessionRef.current = 0;
+        void onStopTrackingRef.current?.(sid).catch(() => {});
       }
+      if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
+      if (calibrationTimerRef.current) clearTimeout(calibrationTimerRef.current);
       for (const u of urls) URL.revokeObjectURL(u);
       urls.clear();
     };
@@ -579,13 +624,9 @@ export function Live2DStudio({
   useEffect(() => {
     const prev = prevTrackingRef.current;
     prevTrackingRef.current = trackingState;
-    if (
-      driveMode === 'tracking' &&
-      (prev === 'starting' || prev === 'running') &&
-      trackingState === 'stopped'
-    ) {
-      autoStartedTrackingRef.current = false;
-      if (trackingError) {
+    if ((prev === 'starting' || prev === 'running') && trackingState === 'stopped') {
+      ownedTrackingSessionRef.current = 0;
+      if (driveMode === 'tracking' && trackingError) {
         setError(trackingError);
         setDriveMode('mouse');
       }
@@ -593,9 +634,33 @@ export function Live2DStudio({
   }, [driveMode, trackingError, trackingState]);
 
   function releaseAutoTracking() {
-    if (!autoStartedTrackingRef.current) return;
-    autoStartedTrackingRef.current = false;
-    void onStopTrackingRef.current?.().catch(() => {});
+    autoStartTokenRef.current += 1;
+    const sid = ownedTrackingSessionRef.current;
+    if (sid <= 0) return;
+    ownedTrackingSessionRef.current = 0;
+    void onStopTrackingRef.current?.(sid).catch(() => {});
+  }
+
+  function handleStudioCalibrate() {
+    if (!onCalibrateNeutral) return;
+    if (calibrationTimerRef.current) {
+      clearTimeout(calibrationTimerRef.current);
+      calibrationTimerRef.current = null;
+    }
+    onCalibrateNeutral(
+      editingTarget?.path ?? null,
+      (message, isError) => {
+        setCalibrationFeedback({ message, error: !!isError });
+        if (calibrationTimerRef.current) clearTimeout(calibrationTimerRef.current);
+        calibrationTimerRef.current = setTimeout(
+          () => setCalibrationFeedback((cur) => (cur?.message === message ? null : cur)),
+          isError ? 5000 : 3500,
+        );
+      },
+      (neutral) => {
+        setDraftNeutral(neutral);
+      },
+    );
   }
 
   function switchDriveMode(next: StudioDriveMode) {
@@ -605,15 +670,34 @@ export function Live2DStudio({
       setDriveMode('tracking');
       setError('');
       if (trackingState === 'stopped' && onStartTracking) {
-        autoStartedTrackingRef.current = true;
-        void onStartTracking().catch((err) => {
-          autoStartedTrackingRef.current = false;
-          setError(err instanceof Error ? err.message : String(err));
-          setDriveMode('mouse');
-        });
-      } else if (trackingState === 'paused' && onResumeTracking) {
-        onResumeTracking();
+        const token = ++autoStartTokenRef.current;
+        void onStartTracking()
+          .then((sessionId) => {
+            if (!sessionId || sessionId <= 0) {
+              if (autoStartTokenRef.current === token && driveModeRef.current === 'tracking') {
+                setDriveMode('mouse');
+              }
+              return;
+            }
+            if (
+              autoStartTokenRef.current !== token ||
+              !openRef.current ||
+              driveModeRef.current !== 'tracking'
+            ) {
+              void onStopTrackingRef.current?.(sessionId).catch(() => {});
+              return;
+            }
+            ownedTrackingSessionRef.current = sessionId;
+          })
+          .catch((err) => {
+            if (autoStartTokenRef.current === token) {
+              setError(err instanceof Error ? err.message : String(err));
+              setDriveMode('mouse');
+            }
+          });
       }
+      // Note: if tracking is currently paused by the user on the stage, keep it paused
+      // so the explicit HUD "Resume" button controls when camera capture resumes.
       return;
     }
     releaseAutoTracking();
@@ -630,8 +714,10 @@ export function Live2DStudio({
 
   function flashStatus(msg: string) {
     setStatusToast(msg);
-    setTimeout(() => {
+    if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
+    statusToastTimerRef.current = setTimeout(() => {
       setStatusToast((cur) => (cur === msg ? '' : cur));
+      statusToastTimerRef.current = null;
     }, 3500);
   }
 
@@ -640,6 +726,8 @@ export function Live2DStudio({
     sourceModel: ModelInfo | null,
     rawSources?: Record<string, RawLayerSource>,
   ) {
+    projectGenRef.current += 1;
+    docRevisionRef.current += 1;
     setPkg(nextPkg);
     const clonedDoc = structuredClone(nextPkg.document);
     setDoc(clonedDoc);
@@ -665,6 +753,8 @@ export function Live2DStudio({
     setTalkSim(false);
     setShowcaseMode(false);
     setCompareOriginal(false);
+    setDraftNeutral(undefined);
+    setCalibrationFeedback(null);
     setManualParams({ ...DEFAULT_STUDIO_PARAMS });
     releaseAutoTracking();
     setDriveMode('mouse');
@@ -696,6 +786,18 @@ export function Live2DStudio({
     try {
       const loaded = await onLoadExistingModel(entry);
       if (opIdRef.current !== op) return;
+      const refFile = loaded.document.Reference?.File;
+      const refBytes = refFile ? loaded.files.get(refFile) : undefined;
+      if (refFile && refBytes) {
+        const refMime = /\.jpe?g$/i.test(refFile)
+          ? 'image/jpeg'
+          : /\.webp$/i.test(refFile)
+            ? 'image/webp'
+            : 'image/png';
+        setAiReferenceBytes({ bytes: refBytes, mimeType: refMime });
+      } else {
+        setAiReferenceBytes(null);
+      }
       hydrateStudioPackage(loaded, entry);
       flashStatus(t('aiAvatar.loadedEditNotice', { name: entry.name }));
     } catch (err) {
@@ -711,6 +813,8 @@ export function Live2DStudio({
 
   function resetProjectToEmpty() {
     opIdRef.current += 1;
+    projectGenRef.current += 1;
+    docRevisionRef.current += 1;
     setBusyStep(0);
     setBusyLabel('');
     setPkg(null);
@@ -725,6 +829,8 @@ export function Live2DStudio({
     setShowcaseMode(false);
     setCompareOriginal(false);
     setAiReferenceBytes(null);
+    setDraftNeutral(undefined);
+    setCalibrationFeedback(null);
     setShowRig(false);
     setWireframe(false);
     setManualParams({ ...DEFAULT_STUDIO_PARAMS });
@@ -838,12 +944,13 @@ export function Live2DStudio({
     }
     const staged = toStaged(file, 0, 1);
     setSingleImage(staged);
-    setAiReferenceBytes({ bytes: staged.bytes, mimeType: staged.mimeType });
-    const nextName =
-      !modelName || modelName === 'Mori' || (prevName && modelName === prevName)
-        ? staged.name
-        : modelName;
-    setModelName(nextName);
+    if (!pkgRef.current) {
+      const nextName =
+        !modelName || modelName === 'Mori' || (prevName && modelName === prevName)
+          ? staged.name
+          : modelName;
+      setModelName(nextName);
+    }
   }
 
   function clearSingleImage() {
@@ -857,52 +964,114 @@ export function Live2DStudio({
     }
   }
 
-  dropActionRef.current = async (paths: string[]) => {
-    if (!native || !paths.length || isBusy || picking) return;
-    try {
-      const files = await invoke<PickedImageFile[]>('read_image_paths', { paths });
-      if (!files.length) return;
-      if (leftTab === 'layers' && pkg && doc) {
-        // Append dropped images directly into the active Layer Studio!
-        let currentPkg: Leaf2DPackage = {
-          ...pkg,
-          name: modelName,
-          document: structuredClone(doc),
-          files: new Map(pkg.files),
-        };
-        const addedRaw: Record<string, RawLayerSource> = {};
-        let lastId = selectedLayerId;
-        for (const file of files) {
-          const bytes = base64ToUint8(file.dataBase64);
-          const stem = file.name.replace(/\.[^.]+$/, '');
-          const res = await appendLayerToPackage(
-            currentPkg,
-            { name: stem || 'Layer', bytes, mimeType: file.mimeType },
-            { removeBackground: autoRemoveBg, tolerance: mattingTolerance },
-          );
-          currentPkg = res.pkg;
-          lastId = res.layer.Id;
-          addedRaw[res.layer.Id] = {
+  async function appendPickedFilesToActiveProject(files: PickedImageFile[]) {
+    const gen = projectGenRef.current;
+    const basePkg = pkgRef.current;
+    const baseDoc = docRef.current;
+    if (!basePkg || !baseDoc || !files.length) return;
+
+    const stagedResults: {
+      layer: Leaf2DLayerSpec;
+      fileBytes: Uint8Array;
+      raw: RawLayerSource;
+    }[] = [];
+    let scratchPkg: Leaf2DPackage = {
+      ...basePkg,
+      name: modelNameRef.current,
+      document: structuredClone(baseDoc),
+      files: new Map(basePkg.files),
+    };
+    for (const file of files) {
+      const bytes = base64ToUint8(file.dataBase64);
+      const stem = file.name.replace(/\.[^.]+$/, '');
+      const res = await appendLayerToPackage(
+        scratchPkg,
+        { name: stem || 'Layer', bytes, mimeType: file.mimeType },
+        { removeBackground: autoRemoveBg, tolerance: mattingTolerance },
+      );
+      if (projectGenRef.current !== gen) return;
+      const pngBytes = res.pkg.files.get(res.layer.File);
+      if (pngBytes) {
+        stagedResults.push({
+          layer: res.layer,
+          fileBytes: pngBytes,
+          raw: {
             bytes,
             mimeType: file.mimeType,
             removeBackground: autoRemoveBg,
             tolerance: mattingTolerance,
             hadNativeAlpha: res.hadNativeAlpha,
-          };
-        }
-        setPkg(currentPkg);
-        setDoc(structuredClone(currentPkg.document));
-        setBaseLayerPositions((prev) => {
-          const next = { ...prev };
-          for (const l of currentPkg.document.Layers) {
-            if (!next[l.Id]) next[l.Id] = [...l.Position];
-          }
-          return next;
+          },
         });
-        setRawLayerSources((prev) => ({ ...prev, ...addedRaw }));
-        setSelectedLayerId(lastId);
-        setStructuralVersion((v) => v + 1);
-        flashStatus(t('aiAvatar.layerAddedToast', { count: files.length }));
+      }
+      scratchPkg = res.pkg;
+    }
+
+    if (projectGenRef.current !== gen || !stagedResults.length) return;
+    const latestPkg = pkgRef.current;
+    const latestDoc = docRef.current;
+    if (!latestPkg || !latestDoc) return;
+
+    const mergedFiles = new Map(latestPkg.files);
+    const mergedDoc = structuredClone(latestDoc);
+    const existingIds = new Set(mergedDoc.Layers.map((l) => l.Id));
+    const existingFiles = new Set(mergedDoc.Layers.map((l) => l.File));
+    const addedRaw: Record<string, RawLayerSource> = {};
+    let lastId = selectedLayerIdRef.current;
+
+    for (const item of stagedResults) {
+      const layer = structuredClone(item.layer);
+      let id = layer.Id;
+      let n = 2;
+      while (existingIds.has(id)) {
+        id = `${layer.Id}_${n++}`;
+      }
+      layer.Id = id;
+      existingIds.add(id);
+
+      let filePath = layer.File;
+      let fn = 2;
+      while (existingFiles.has(filePath) || mergedFiles.has(filePath)) {
+        filePath = `layers/${id}_${fn++}.png`;
+      }
+      layer.File = filePath;
+      existingFiles.add(filePath);
+
+      mergedFiles.set(filePath, item.fileBytes);
+      mergedDoc.Layers.push(layer);
+      addedRaw[id] = item.raw;
+      lastId = id;
+    }
+
+    docRevisionRef.current += 1;
+    const mergedPkg: Leaf2DPackage = {
+      ...latestPkg,
+      name: modelNameRef.current,
+      document: mergedDoc,
+      files: mergedFiles,
+    };
+    setPkg(mergedPkg);
+    setDoc(structuredClone(mergedDoc));
+    setBaseLayerPositions((prev) => {
+      const next = { ...prev };
+      for (const l of mergedDoc.Layers) {
+        if (!next[l.Id]) next[l.Id] = [...l.Position];
+      }
+      return next;
+    });
+    setRawLayerSources((prev) => ({ ...prev, ...addedRaw }));
+    setSelectedLayerId(lastId);
+    setStructuralVersion((v) => v + 1);
+    flashStatus(t('aiAvatar.layerAddedToast', { count: stagedResults.length }));
+  }
+
+  dropActionRef.current = async (paths: string[]) => {
+    if (!native || !paths.length || isBusy || picking) return;
+    try {
+      const files = await invoke<PickedImageFile[]>('read_image_paths', { paths });
+      if (!files.length) return;
+      if (leftTab === 'layers' && pkgRef.current && docRef.current) {
+        await appendPickedFilesToActiveProject(files);
       } else if (files.length === 1 && sourceMode !== 'layers') {
         setLeftTab('source');
         setSourceMode('single');
@@ -955,17 +1124,41 @@ export function Live2DStudio({
       });
       if (opIdRef.current !== op) return { layers: [] };
 
-      if (nativeRes.images.length >= 3) {
-        const roles: Leaf2DLayerRole[] = ['backHair', 'head', 'body', 'bangs', 'accessory'];
-        const names = ['Back Hair', 'Head & Face', 'Body & Outfit', 'Front Hair', 'Accessory'];
+      if (nativeRes.images.length >= 4) {
+        const backHair = {
+          bytes: base64ToUint8(nativeRes.images[0].dataBase64),
+          mimeType: nativeRes.images[0].mimeType,
+        };
+        const headFull = {
+          bytes: base64ToUint8(nativeRes.images[1].dataBase64),
+          mimeType: nativeRes.images[1].mimeType,
+        };
+        const body = {
+          bytes: base64ToUint8(nativeRes.images[2].dataBase64),
+          mimeType: nativeRes.images[2].mimeType,
+        };
+        const frontHair = {
+          bytes: base64ToUint8(nativeRes.images[3].dataBase64),
+          mimeType: nativeRes.images[3].mimeType,
+        };
+        const decomposed = await decomposeFineAiLayers({
+          backHair,
+          body,
+          headFull,
+          frontHair,
+          tolerance,
+        });
+        if (opIdRef.current !== op) return { layers: [] };
+        const extras: AutoRigLayerInput[] = nativeRes.images.slice(4, 6).map((img, i) => ({
+          id: i === 0 ? 'accessory' : `layer_${i + 5}`,
+          name: i === 0 ? 'Accessory' : `Layer ${i + 5}`,
+          role: i === 0 ? 'accessory' : 'custom',
+          bytes: base64ToUint8(img.dataBase64),
+          mimeType: img.mimeType,
+        }));
         return {
-          layers: nativeRes.images.slice(0, 6).map((img, i) => ({
-            id: roles[i] ?? `layer_${i + 1}`,
-            name: names[i] ?? `Layer ${i + 1}`,
-            role: roles[i] ?? 'custom',
-            bytes: base64ToUint8(img.dataBase64),
-            mimeType: img.mimeType,
-          })),
+          ...decomposed,
+          layers: [...decomposed.layers, ...extras],
         };
       }
     }
@@ -1126,7 +1319,6 @@ export function Live2DStudio({
       if (opIdRef.current !== op) return;
       const baseImg = portrait.images[0];
       const baseBytes = base64ToUint8(baseImg.dataBase64);
-      setAiReferenceBytes({ bytes: baseBytes, mimeType: baseImg.mimeType });
 
       let layerInputs: AutoRigLayerInput[];
       let exactLandmarks: DetectedFacialLandmarks | undefined;
@@ -1175,6 +1367,7 @@ export function Live2DStudio({
           };
         }
       }
+      setAiReferenceBytes({ bytes: baseBytes, mimeType: baseImg.mimeType });
       hydrateStudioPackage(built, null, rawMap);
       flashStatus(t('aiAvatar.rigCompleteToast'));
     } catch (err) {
@@ -1213,7 +1406,6 @@ export function Live2DStudio({
     setBusyStep(2);
     setBusyLabel(t('aiAvatar.stepSplitting'));
     try {
-      setAiReferenceBytes({ bytes: sourceBytes, mimeType: sourceMime });
       const split = await runAiLayerSplit(sourceBytes, sourceMime, op, mattingTolerance);
       const layerInputs = split.layers;
       if (opIdRef.current !== op || !layerInputs.length) return;
@@ -1242,6 +1434,7 @@ export function Live2DStudio({
           };
         }
       }
+      setAiReferenceBytes({ bytes: sourceBytes, mimeType: sourceMime });
       hydrateStudioPackage(built, null, rawMap);
       flashStatus(t('aiAvatar.rigCompleteToast'));
     } catch (err) {
@@ -1293,6 +1486,9 @@ export function Live2DStudio({
           };
         }
       }
+      setAiReferenceBytes(
+        referenceImage ? { bytes: referenceImage.bytes, mimeType: referenceImage.mimeType } : null,
+      );
       hydrateStudioPackage(built, null, rawMap);
       flashStatus(t('aiAvatar.rigCompleteToast'));
     } catch (err) {
@@ -1309,6 +1505,7 @@ export function Live2DStudio({
   // ---- Live Project Mutation Helpers ----
 
   function commitDocPatch(updater: (draft: Leaf2DDocument) => void, rebuild = false) {
+    docRevisionRef.current += 1;
     setDoc((prev) => {
       if (!prev) return prev;
       const next = structuredClone(prev);
@@ -1379,85 +1576,54 @@ export function Live2DStudio({
   }
 
   async function handleAddLayerToProject() {
-    if (!pkg || !doc) return;
+    if (!pkgRef.current || !docRef.current) return;
     setError('');
     try {
       const picked = await pickImages(true, addLayerInputRef);
       if (!picked.length) return;
-      let currentPkg: Leaf2DPackage = {
-        ...pkg,
-        name: modelName,
-        document: structuredClone(doc),
-        files: new Map(pkg.files),
-      };
-      const addedRaw: Record<string, RawLayerSource> = {};
-      let lastId = selectedLayerId;
-      for (const file of picked) {
-        const bytes = base64ToUint8(file.dataBase64);
-        const stem = file.name.replace(/\.[^.]+$/, '');
-        const res = await appendLayerToPackage(
-          currentPkg,
-          { name: stem || 'Layer', bytes, mimeType: file.mimeType },
-          { removeBackground: autoRemoveBg, tolerance: mattingTolerance },
-        );
-        currentPkg = res.pkg;
-        lastId = res.layer.Id;
-        addedRaw[res.layer.Id] = {
-          bytes,
-          mimeType: file.mimeType,
-          removeBackground: autoRemoveBg,
-          tolerance: mattingTolerance,
-          hadNativeAlpha: res.hadNativeAlpha,
-        };
-      }
-      setPkg(currentPkg);
-      setDoc(structuredClone(currentPkg.document));
-      setBaseLayerPositions((prev) => {
-        const next = { ...prev };
-        for (const l of currentPkg.document.Layers) {
-          if (!next[l.Id]) next[l.Id] = [...l.Position];
-        }
-        return next;
-      });
-      setRawLayerSources((prev) => ({ ...prev, ...addedRaw }));
-      setSelectedLayerId(lastId);
-      setStructuralVersion((v) => v + 1);
-      flashStatus(t('aiAvatar.layerAddedToast', { count: picked.length }));
+      await appendPickedFilesToActiveProject(picked);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function handleReplaceLayerImage(layerId: string) {
-    if (!pkg || !doc) return;
+    const startGen = projectGenRef.current;
+    const startDoc = docRef.current;
+    if (!pkgRef.current || !startDoc) return;
     setError('');
     try {
       const picked = await pickImages(false, replaceLayerInputRef);
       const first = picked[0];
-      if (!first) return;
-      const targetLayer = doc.Layers.find((l) => l.Id === layerId);
-      if (!targetLayer) return;
+      if (!first || projectGenRef.current !== startGen) return;
+      const currentDoc = docRef.current;
+      const targetLayer = currentDoc?.Layers.find((l) => l.Id === layerId);
+      if (!currentDoc || !targetLayer) return;
       const rawBytes = base64ToUint8(first.dataBase64);
       const processed = await reprocessLayerImage(rawBytes, first.mimeType, {
         removeBackground: autoRemoveBg,
         tolerance: mattingTolerance,
         role: targetLayer.Role,
       });
-      const cw = doc.Canvas.Width;
-      const ch = doc.Canvas.Height;
+      if (projectGenRef.current !== startGen) return;
+      const latestDoc = docRef.current;
+      const latestLayer = latestDoc?.Layers.find((l) => l.Id === layerId);
+      if (!latestDoc || !latestLayer) return;
+      const cw = latestDoc.Canvas.Width;
+      const ch = latestDoc.Canvas.Height;
       const nextAnchor: Vec2 = [processed.width / 2, processed.height / 2];
       const sizeChanged =
-        Math.abs(targetLayer.Anchor[0] * 2 - processed.width) > 2 ||
-        Math.abs(targetLayer.Anchor[1] * 2 - processed.height) > 2;
+        Math.abs(latestLayer.Anchor[0] * 2 - processed.width) > 2 ||
+        Math.abs(latestLayer.Anchor[1] * 2 - processed.height) > 2;
       const nextScale = sizeChanged
         ? processed.width === cw && processed.height === ch
           ? 1
           : Math.min(cw / processed.width, ch / processed.height)
-        : targetLayer.Scale;
+        : latestLayer.Scale;
       setPkg((prev) => {
         if (!prev) return prev;
         const nextFiles = new Map(prev.files);
-        nextFiles.set(targetLayer.File, processed.pngBytes);
+        nextFiles.set(latestLayer.File, processed.pngBytes);
         return { ...prev, files: nextFiles };
       });
       commitDocPatch((draft) => {
@@ -1477,7 +1643,7 @@ export function Live2DStudio({
           hadNativeAlpha: processed.hadNativeAlpha,
         },
       }));
-      flashStatus(t('aiAvatar.layerReplacedToast', { name: targetLayer.Name }));
+      flashStatus(t('aiAvatar.layerReplacedToast', { name: latestLayer.Name }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -1489,19 +1655,95 @@ export function Live2DStudio({
     tolerance: number,
   ) {
     const src = rawLayerSources[layerId];
-    if (!pkg || !doc || !src) return;
-    const targetLayer = doc.Layers.find((l) => l.Id === layerId);
+    const startGen = projectGenRef.current;
+    const activePkg = pkgRef.current;
+    const activeDoc = docRef.current;
+    if (!activePkg || !activeDoc || !src) return;
+    const targetLayer = activeDoc.Layers.find((l) => l.Id === layerId);
     if (!targetLayer) return;
+    const group = src.mattingGroup;
+    const groupRoles: Leaf2DLayerRole[] =
+      group === 'backHair'
+        ? ['backHair', 'hairTailL', 'hairTailR']
+        : group === 'frontHair'
+          ? ['bangs', 'hair', 'hairSideL', 'hairSideR']
+          : [];
     setRawLayerSources((prev) => {
-      const current = prev[layerId] ?? src;
-      return { ...prev, [layerId]: { ...current, removeBackground: removeBg, tolerance } };
+      const next = { ...prev };
+      if (group && groupRoles.length) {
+        for (const l of activeDoc.Layers) {
+          if (groupRoles.includes(l.Role) && prev[l.Id]?.mattingGroup === group) {
+            next[l.Id] = { ...prev[l.Id], removeBackground: removeBg, tolerance };
+          }
+        }
+      } else {
+        const current = prev[layerId] ?? src;
+        next[layerId] = { ...current, removeBackground: removeBg, tolerance };
+      }
+      return next;
     });
     try {
+      if (group === 'backHair' || group === 'frontHair') {
+        const snapshotPkg: Leaf2DPackage = {
+          ...activePkg,
+          document: structuredClone(activeDoc),
+          files: new Map(activePkg.files),
+        };
+        const resplit =
+          group === 'backHair'
+            ? await resplitBackHairForPackage(
+                src.bytes,
+                src.mimeType,
+                snapshotPkg,
+                tolerance,
+                removeBg,
+              )
+            : await resplitFrontHairForPackage(
+                src.bytes,
+                src.mimeType,
+                snapshotPkg,
+                tolerance,
+                removeBg,
+              );
+        if (projectGenRef.current !== startGen) return;
+        const latestDoc = docRef.current;
+        if (!latestDoc) return;
+        docRevisionRef.current += 1;
+        setRawLayerSources((prev) => {
+          const next = { ...prev };
+          for (const l of latestDoc.Layers) {
+            if (groupRoles.includes(l.Role) && prev[l.Id]?.mattingGroup === group) {
+              next[l.Id] = {
+                ...prev[l.Id],
+                removeBackground: removeBg,
+                tolerance,
+                hadNativeAlpha: resplit.hadNativeAlpha,
+              };
+            }
+          }
+          return next;
+        });
+        setPkg((prev) => {
+          if (!prev) return prev;
+          const nextFiles = new Map(prev.files);
+          for (const [file, bytes] of resplit.updates) {
+            nextFiles.set(file, bytes);
+          }
+          return { ...prev, files: nextFiles };
+        });
+        setStructuralVersion((v) => v + 1);
+        return;
+      }
+
       const processed = await reprocessLayerImage(src.bytes, src.mimeType, {
         removeBackground: removeBg,
         tolerance,
         role: targetLayer.Role,
       });
+      if (projectGenRef.current !== startGen) return;
+      const latestLayer = docRef.current?.Layers.find((l) => l.Id === layerId);
+      if (!latestLayer) return;
+      docRevisionRef.current += 1;
       setRawLayerSources((prev) => {
         const current = prev[layerId] ?? src;
         return {
@@ -1517,7 +1759,7 @@ export function Live2DStudio({
       setPkg((prev) => {
         if (!prev) return prev;
         const nextFiles = new Map(prev.files);
-        nextFiles.set(targetLayer.File, processed.pngBytes);
+        nextFiles.set(latestLayer.File, processed.pngBytes);
         return { ...prev, files: nextFiles };
       });
       setStructuralVersion((v) => v + 1);
@@ -1527,7 +1769,8 @@ export function Live2DStudio({
   }
 
   async function handleRegenerateSingleLayerWithAi(layer: Leaf2DLayerSpec) {
-    if (!pkg || !doc || !aiReferenceBytes || !native || !hasApiAuth) return;
+    const startGen = projectGenRef.current;
+    if (!pkgRef.current || !docRef.current || !aiReferenceBytes || !native || !hasApiAuth) return;
     const partMap: Partial<Record<Leaf2DLayerRole, 'back_hair' | 'head' | 'body' | 'bangs'>> = {
       backHair: 'back_hair',
       hairTailL: 'back_hair',
@@ -1536,6 +1779,8 @@ export function Live2DStudio({
       body: 'body',
       bangs: 'bangs',
       hair: 'bangs',
+      hairSideL: 'bangs',
+      hairSideR: 'bangs',
     };
     const partKey = partMap[layer.Role];
     if (!partKey) return;
@@ -1559,36 +1804,64 @@ export function Live2DStudio({
         aspectRatio: '3:4',
         protocol: settings.aiApiProtocol,
       });
-      if (opIdRef.current !== op) return;
+      if (opIdRef.current !== op || projectGenRef.current !== startGen) return;
       const first = res.images[0];
       if (!first) return;
+      const latestPkg = pkgRef.current;
+      const latestDoc = docRef.current;
+      if (!latestPkg || !latestDoc) return;
       const rawBytes = base64ToUint8(first.dataBase64);
-      const hasBackHairGroup =
-        partKey === 'back_hair' &&
-        doc.Layers.some((l) => l.Role === 'hairTailL' || l.Role === 'hairTailR');
-      if (hasBackHairGroup) {
-        const resplit = await resplitBackHairForPackage(
-          rawBytes,
-          first.mimeType,
-          pkg,
-          mattingTolerance,
-        );
-        if (opIdRef.current !== op) return;
-        const nextFiles = new Map(pkg.files);
-        for (const [file, bytes] of resplit.updates) {
-          nextFiles.set(file, bytes);
-        }
-        setPkg({ ...pkg, files: nextFiles });
+      const snapshotPkg: Leaf2DPackage = {
+        ...latestPkg,
+        document: structuredClone(latestDoc),
+        files: new Map(latestPkg.files),
+      };
+
+      if (partKey === 'back_hair' || partKey === 'bangs') {
+        const resplit =
+          partKey === 'back_hair'
+            ? await resplitBackHairForPackage(
+                rawBytes,
+                first.mimeType,
+                snapshotPkg,
+                mattingTolerance,
+                true,
+              )
+            : await resplitFrontHairForPackage(
+                rawBytes,
+                first.mimeType,
+                snapshotPkg,
+                mattingTolerance,
+                true,
+              );
+        if (opIdRef.current !== op || projectGenRef.current !== startGen) return;
+        const currentDoc = docRef.current;
+        if (!currentDoc) return;
+        docRevisionRef.current += 1;
+        setPkg((prev) => {
+          if (!prev) return prev;
+          const nextFiles = new Map(prev.files);
+          for (const [file, bytes] of resplit.updates) {
+            nextFiles.set(file, bytes);
+          }
+          return { ...prev, files: nextFiles };
+        });
+        const group: 'backHair' | 'frontHair' = partKey === 'back_hair' ? 'backHair' : 'frontHair';
+        const roles: Leaf2DLayerRole[] =
+          partKey === 'back_hair'
+            ? ['backHair', 'hairTailL', 'hairTailR']
+            : ['bangs', 'hair', 'hairSideL', 'hairSideR'];
         setRawLayerSources((prev) => {
           const next = { ...prev };
-          for (const l of doc.Layers) {
-            if (l.Role === 'backHair' || l.Role === 'hairTailL' || l.Role === 'hairTailR') {
+          for (const l of currentDoc.Layers) {
+            if (roles.includes(l.Role)) {
               next[l.Id] = {
                 bytes: rawBytes,
                 mimeType: first.mimeType,
                 removeBackground: true,
                 tolerance: mattingTolerance,
                 hadNativeAlpha: resplit.hadNativeAlpha,
+                mattingGroup: group,
               };
             }
           }
@@ -1600,10 +1873,16 @@ export function Live2DStudio({
           tolerance: mattingTolerance,
           role: layer.Role,
         });
-        if (opIdRef.current !== op) return;
-        const nextFiles = new Map(pkg.files);
-        nextFiles.set(layer.File, processed.pngBytes);
-        setPkg({ ...pkg, files: nextFiles });
+        if (opIdRef.current !== op || projectGenRef.current !== startGen) return;
+        const currentLayer = docRef.current?.Layers.find((l) => l.Id === layer.Id);
+        if (!currentLayer) return;
+        docRevisionRef.current += 1;
+        setPkg((prev) => {
+          if (!prev) return prev;
+          const nextFiles = new Map(prev.files);
+          nextFiles.set(currentLayer.File, processed.pngBytes);
+          return { ...prev, files: nextFiles };
+        });
         setRawLayerSources((prev) => ({
           ...prev,
           [layer.Id]: {
@@ -1717,17 +1996,26 @@ export function Live2DStudio({
   }
 
   async function handleSave(mode: 'new' | 'replace') {
+    const startGen = projectGenRef.current;
+    const startRev = docRevisionRef.current;
     setError('');
     setSaving(true);
     try {
       const synced = await buildSyncedPackage();
       if (!synced) return;
-      if (mode === 'replace' && editingTarget && !editingTarget.builtin) {
-        await onReplaceExisting(editingTarget.id, synced);
-      } else {
-        await onSaveNew(synced);
+      const saved =
+        mode === 'replace' && editingTarget && !editingTarget.builtin
+          ? await onReplaceExisting(editingTarget.id, synced)
+          : await onSaveNew(synced);
+      if (!saved) {
+        if (!native) setError(t('studio.aiSaveNeedsDesktop'));
+        return;
       }
-      onClose();
+      if (projectGenRef.current === startGen && docRevisionRef.current === startRev) {
+        onClose();
+      } else {
+        flashStatus(t('aiAvatar.savedWithPendingEdits'));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1907,6 +2195,7 @@ export function Live2DStudio({
   return (
     <div
       id="live2d-studio"
+      data-studio-modal="true"
       role="dialog"
       aria-modal="true"
       aria-labelledby="live2d-studio-title"
@@ -1950,7 +2239,10 @@ export function Live2DStudio({
               id="studio-model-name"
               aria-label={t('aiAvatar.nameLabel')}
               value={modelName}
-              onChange={(e) => setModelName(e.target.value)}
+              onChange={(e) => {
+                docRevisionRef.current += 1;
+                setModelName(e.target.value);
+              }}
               placeholder="Mori"
               className="h-8 w-36 text-xs font-medium bg-background"
             />
@@ -2231,7 +2523,7 @@ export function Live2DStudio({
                             key={preset.id}
                             type="button"
                             onClick={() => {
-                              setPrompt(preset.prompt);
+                              setPrompt(t(preset.promptKey));
                               setModelName(preset.name);
                             }}
                             className="rounded-full border border-border bg-[#fbf8fa] px-2.5 py-0.5 text-[11px] font-medium text-foreground/85 hover:border-primary/50 hover:bg-primary/5"
@@ -2450,12 +2742,12 @@ export function Live2DStudio({
                     <p className="text-[11.5px] leading-relaxed text-muted-foreground">
                       {t('aiAvatar.layersIntro')}
                     </p>
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2">
                       <Button
                         type="button"
                         variant="outline"
                         size="sm"
-                        className="flex-1 gap-1.5 text-xs"
+                        className="flex-1 min-w-[110px] gap-1.5 text-xs"
                         disabled={isBusy}
                         onClick={async () => {
                           const files = await pickImages(true, layersInputRef);
@@ -2477,7 +2769,7 @@ export function Live2DStudio({
                         type="button"
                         variant="outline"
                         size="sm"
-                        className="text-xs"
+                        className="flex-1 min-w-[110px] text-xs"
                         disabled={isBusy}
                         onClick={async () => {
                           const files = await pickImages(false, refInputRef);
@@ -2486,9 +2778,11 @@ export function Live2DStudio({
                           setReferenceImage(toStaged(files[0], 0, 1));
                         }}
                       >
-                        {referenceImage
-                          ? t('aiAvatar.replaceReference')
-                          : t('aiAvatar.optionalReference')}
+                        <span className="truncate">
+                          {referenceImage
+                            ? t('aiAvatar.replaceReference')
+                            : t('aiAvatar.optionalReference')}
+                        </span>
                       </Button>
                     </div>
 
@@ -2551,7 +2845,7 @@ export function Live2DStudio({
                                 type="button"
                                 variant="ghost"
                                 size="icon-sm"
-                                aria-label={t('app.removeModel')}
+                                aria-label={t('aiAvatar.deleteLayer')}
                                 onClick={() => {
                                   URL.revokeObjectURL(layer.previewUrl);
                                   stagedUrlsRef.current.delete(layer.previewUrl);
@@ -2661,6 +2955,8 @@ export function Live2DStudio({
                         'body',
                         'bangs',
                         'hair',
+                        'hairSideL',
+                        'hairSideR',
                       ].includes(layer.Role);
                     return (
                       <div
@@ -2692,7 +2988,7 @@ export function Live2DStudio({
                               <span className="truncate text-xs font-semibold">{layer.Name}</span>
                               {doc?.Rig.Head.Layer === layer.Id && (
                                 <span className="rounded bg-primary/12 px-1 py-0.2 text-[9.5px] font-semibold text-primary shrink-0">
-                                  HEAD
+                                  {t('aiAvatar.headBadge')}
                                 </span>
                               )}
                             </div>
@@ -2907,7 +3203,7 @@ export function Live2DStudio({
           {/* Top Viewport Toolbar — single 46px row flush with left & right panel headers */}
           <div
             id="studio-viewport-toolbar"
-            className="z-10 flex h-[46px] shrink-0 items-center justify-between gap-1.5 overflow-x-auto border-b border-border/70 bg-white/90 px-2.5 backdrop-blur-sm"
+            className="z-10 flex h-[46px] shrink-0 items-center justify-between gap-1 overflow-x-auto border-b border-border/70 bg-white/90 px-2 backdrop-blur-sm"
           >
             {/* Drive Mode & Visual Overlays */}
             <div className="flex shrink-0 items-center gap-1">
@@ -2984,12 +3280,14 @@ export function Live2DStudio({
                 variant={showcaseMode ? 'default' : 'outline'}
                 disabled={!pkg}
                 title={t('aiAvatar.showcaseToggleFull')}
+                aria-label={t('aiAvatar.showcaseToggleFull')}
                 onClick={() => {
                   setShowcaseMode((v) => {
                     const next = !v;
                     if (next) {
                       setCompareOriginal(false);
                       releaseAutoTracking();
+                      if (driveModeRef.current === 'tracking') setDriveMode('mouse');
                     }
                     return next;
                   });
@@ -3001,7 +3299,7 @@ export function Live2DStudio({
                 ) : (
                   <Play size={11.5} aria-hidden="true" />
                 )}
-                {t('aiAvatar.showcaseToggle')}
+                <span className="hidden min-[1400px]:inline">{t('aiAvatar.showcaseToggle')}</span>
               </Button>
               {originalRefUrl && (
                 <Button
@@ -3011,6 +3309,7 @@ export function Live2DStudio({
                   variant={compareOriginal ? 'default' : 'outline'}
                   disabled={!pkg}
                   title={t('aiAvatar.compareOriginalFull')}
+                  aria-label={t('aiAvatar.compareOriginalFull')}
                   onClick={() => {
                     setCompareOriginal((v) => {
                       const next = !v;
@@ -3021,7 +3320,9 @@ export function Live2DStudio({
                   className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-[11px]"
                 >
                   <ImageIcon size={11.5} aria-hidden="true" />
-                  {t('aiAvatar.compareOriginal')}
+                  <span className="hidden min-[1400px]:inline">
+                    {t('aiAvatar.compareOriginal')}
+                  </span>
                 </Button>
               )}
               <Button
@@ -3031,11 +3332,12 @@ export function Live2DStudio({
                 variant={wireframe ? 'default' : 'outline'}
                 disabled={!pkg}
                 title={t('aiAvatar.showMeshFull')}
+                aria-label={t('aiAvatar.showMeshFull')}
                 onClick={() => setWireframe((v) => !v)}
                 className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-[11px]"
               >
                 <Grid3x3 size={11.5} aria-hidden="true" />
-                {t('aiAvatar.showMesh')}
+                <span className="hidden min-[1400px]:inline">{t('aiAvatar.showMesh')}</span>
               </Button>
               <Button
                 id="studio-toggle-rig"
@@ -3044,16 +3346,17 @@ export function Live2DStudio({
                 variant={showRig ? 'default' : 'outline'}
                 disabled={!pkg}
                 title={t('aiAvatar.rigOverlayToggleFull')}
+                aria-label={t('aiAvatar.rigOverlayToggleFull')}
                 onClick={() => setShowRig((v) => !v)}
                 className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-[11px]"
               >
                 <Bone size={11.5} aria-hidden="true" />
-                {t('aiAvatar.rigOverlayToggle')}
+                <span className="hidden min-[1400px]:inline">{t('aiAvatar.rigOverlayToggle')}</span>
               </Button>
             </div>
 
             {/* Backdrop Swatches & Zoom Controls */}
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1">
               <div
                 className="flex shrink-0 items-center gap-1 rounded-lg border border-border bg-[#fbf8fa] px-1.5 py-1"
                 role="group"
@@ -3095,7 +3398,7 @@ export function Live2DStudio({
                 >
                   <ZoomOut size={12} />
                 </Button>
-                <span className="w-9 text-center font-mono text-[10.5px] tabular-nums text-muted-foreground">
+                <span className="w-8 text-center font-mono text-[10.5px] tabular-nums text-muted-foreground">
                   {Math.round(zoom * 100)}%
                 </span>
                 <Button
@@ -3152,6 +3455,8 @@ export function Live2DStudio({
                   driveMode={driveMode}
                   manualParams={manualParams}
                   readLiveTracking={readLiveTracking}
+                  draftNeutral={draftNeutral}
+                  targetModelPath={editingTarget?.path ?? null}
                   wireframe={wireframe}
                   showRig={showRig}
                   backdrop={backdrop}
@@ -3174,62 +3479,76 @@ export function Live2DStudio({
                   }
                 />
                 {driveMode === 'tracking' && !showcaseMode && !compareOriginal && (
-                  <div
-                    id="studio-tracking-hud"
-                    className="absolute left-3 top-3 z-10 flex items-center gap-2 rounded-full border border-border/80 bg-white/92 px-2.5 py-1 text-[11px] shadow-xs backdrop-blur-sm"
-                  >
-                    <span
-                      className={`size-2 shrink-0 rounded-full ${
-                        trackingState === 'running' && faceStatus === t('studio.faceDetected')
-                          ? 'bg-emerald-500 animate-pulse'
-                          : trackingState === 'running' || trackingState === 'starting'
-                            ? 'bg-amber-400 animate-pulse'
-                            : 'bg-muted-foreground/45'
-                      }`}
-                      aria-hidden="true"
-                    />
-                    <span className="max-w-[200px] truncate font-medium text-foreground/90">
-                      {trackingState === 'starting'
-                        ? t('aiAvatar.trackingStartingHint')
-                        : faceStatus || t('aiAvatar.trackingActiveHint')}
-                    </span>
-                    {trackingState === 'running' && onCalibrateNeutral && (
-                      <Button
-                        id="studio-tracking-calibrate"
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={!!calibrating}
-                        onClick={onCalibrateNeutral}
-                        className="h-5.5 rounded-full px-2 text-[10.5px]"
+                  <div className="absolute left-3 top-3 z-10 flex flex-col items-start gap-1.5">
+                    <div
+                      id="studio-tracking-hud"
+                      className="flex items-center gap-2 rounded-full border border-border/80 bg-white/92 px-2.5 py-1 text-[11px] shadow-xs backdrop-blur-sm"
+                    >
+                      <span
+                        className={`size-2 shrink-0 rounded-full ${
+                          trackingState === 'running' && faceDetectionState === 'detected'
+                            ? 'bg-emerald-500 animate-pulse'
+                            : trackingState === 'running' || trackingState === 'starting'
+                              ? 'bg-amber-400 animate-pulse'
+                              : 'bg-muted-foreground/45'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span className="max-w-[200px] truncate font-medium text-foreground/90">
+                        {trackingState === 'starting'
+                          ? t('aiAvatar.trackingStartingHint')
+                          : faceStatus || t('aiAvatar.trackingActiveHint')}
+                      </span>
+                      {trackingState === 'running' && onCalibrateNeutral && (
+                        <Button
+                          id="studio-tracking-calibrate"
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={!!calibrating}
+                          onClick={handleStudioCalibrate}
+                          className="h-5.5 rounded-full px-2 text-[10.5px]"
+                        >
+                          {calibrating
+                            ? t('app.calibratingEllipsis')
+                            : t('aiAvatar.trackingCalibrateBtn')}
+                        </Button>
+                      )}
+                      {trackingState === 'paused' && onResumeTracking && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={onResumeTracking}
+                          className="h-5.5 rounded-full px-2 text-[10.5px]"
+                        >
+                          {t('aiAvatar.trackingResumeBtn')}
+                        </Button>
+                      )}
+                      {trackingState === 'stopped' && onStartTracking && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={!trackingReady}
+                          onClick={() => switchDriveMode('tracking')}
+                          className="h-5.5 rounded-full px-2 text-[10.5px]"
+                        >
+                          {t('app.startTracking')}
+                        </Button>
+                      )}
+                    </div>
+                    {calibrationFeedback && (
+                      <div
+                        id="studio-calibration-feedback"
+                        className={`max-w-[340px] rounded-xl border px-2.5 py-1 text-[11px] leading-snug shadow-xs backdrop-blur-sm ${
+                          calibrationFeedback.error
+                            ? 'border-destructive/30 bg-white/95 text-destructive'
+                            : 'border-emerald-200 bg-white/95 text-emerald-800'
+                        }`}
                       >
-                        {calibrating
-                          ? t('app.calibratingEllipsis')
-                          : t('aiAvatar.trackingCalibrateBtn')}
-                      </Button>
-                    )}
-                    {trackingState === 'paused' && onResumeTracking && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={onResumeTracking}
-                        className="h-5.5 rounded-full px-2 text-[10.5px]"
-                      >
-                        {t('aiAvatar.trackingResumeBtn')}
-                      </Button>
-                    )}
-                    {trackingState === 'stopped' && onStartTracking && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={!trackingReady}
-                        onClick={() => switchDriveMode('tracking')}
-                        className="h-5.5 rounded-full px-2 text-[10.5px]"
-                      >
-                        {t('app.startTracking')}
-                      </Button>
+                        {calibrationFeedback.message}
+                      </div>
                     )}
                   </div>
                 )}
@@ -3457,7 +3776,7 @@ export function Live2DStudio({
                           size="sm"
                           disabled={!!calibrating}
                           className="h-6 px-2 text-[10.5px]"
-                          onClick={onCalibrateNeutral}
+                          onClick={handleStudioCalibrate}
                         >
                           {calibrating
                             ? t('app.calibratingEllipsis')

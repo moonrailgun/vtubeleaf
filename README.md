@@ -34,7 +34,7 @@ Drag a complete Live2D (`.model3.json`) or Leaf2D (`.leaf2d.json`) model folder 
 
 The app keeps its own copy after importing, so moving the original files won't affect the character in your library. Click a character card to switch to it.
 
-Plain PNG or JPEG images can't become a character that follows your expressions, but you can place them on the stage as decorations. Only use models you have the rights to use; see the [model notes](vendor/models/README.md) for the sources and terms of the built-in characters.
+Dropping a plain PNG or JPEG image directly onto the stage adds it as a static prop; to turn a front-facing illustration or separated PNG layers into a rigged avatar, open “Live2D Studio” (“AI Create”) instead. Only use models you have the rights to use; see the [model notes](vendor/models/README.md) for the sources and terms of the built-in characters.
 
 ## Streaming and video calls
 

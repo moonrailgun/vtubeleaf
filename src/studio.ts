@@ -8,6 +8,7 @@ import { startFrameLoop } from './frame-loop';
 import { enumerateCaptureDevices, isVTubeLeafCamera } from './camera-devices';
 import {
   defaults,
+  readProfile,
   readSettings,
   readRange,
   FaceMapper,
@@ -44,14 +45,18 @@ import {
   uint8ToBase64,
   type Leaf2DPackage,
 } from './leaf2d/auto-rig';
+import { buildStoredZip } from './leaf2d/zip';
+
+export type FaceDetectionState = 'detected' | 'lost' | 'paused' | 'idle';
 
 export type LiveTrackingSample = {
   tracking: 'stopped' | 'starting' | 'running' | 'paused';
   detected: boolean;
   trackingLost: boolean;
+  audioActive: boolean;
   face: Partial<Face> | null;
   trackingFace: Partial<Face> | null;
-  settings: Settings;
+  settings: Readonly<Settings>;
 };
 
 export function createStudio(
@@ -87,7 +92,14 @@ export function createStudio(
   let lastDetectedFaceAt = 0;
   let latestFace: Partial<Face> | null = null;
   let latestTrackingFace: Partial<Face> | null = null;
+  let latestDetected = false;
+  let latestTrackingLost = false;
+  let faceDetectionState: FaceDetectionState = 'idle';
   let tracking: 'stopped' | 'starting' | 'running' | 'paused' = 'stopped';
+  let trackingSessionId = 0;
+  let nextTrackingSessionId = 0;
+  let micStartedBySessionId = 0;
+  let studioTrackingError = '';
   let phone: PhoneStatus | null = null;
   let phoneDevice = '';
   let inputFps = 0;
@@ -190,6 +202,8 @@ export function createStudio(
     inputFps,
     phone,
     faceStatus,
+    faceDetectionState,
+    studioTrackingError,
     bodyStatus: tracker.bodyStatus,
     handStatus: tracker.handStatus,
     faceInput,
@@ -306,13 +320,16 @@ export function createStudio(
   }
   async function syncOutput() {
     outputStale = false;
-    if (native && outputOpen && !disposed)
+    if (native && outputOpen && !disposed) {
+      // Never propagate provider API credentials into the separate Output window.
+      const outputSettings: Settings = { ...settings, aiApiKey: '' };
       await emitTo('output', 'output-state', {
         model,
         models: library,
-        settings,
+        settings: outputSettings,
         revision: modelRevision,
       } satisfies OutputState);
+    }
   }
   // Window transparency is fixed at creation, so an open output window is recreated.
   // Serialized so fast toggles never create two windows under one label.
@@ -461,33 +478,54 @@ export function createStudio(
       }
     },
     (error) => {
+      const failedSession = trackingSessionId;
       trackingOperation++;
+      trackingSessionId = 0;
       tracking = 'stopped';
       lastFace = null;
       latestFace = null;
       latestTrackingFace = null;
+      latestDetected = false;
+      latestTrackingLost = false;
+      faceDetectionState = 'idle';
       phone = null;
       cancelCalibration();
+      studioTrackingError = error;
+      // Release a microphone that was auto-started by this failed session while keeping any
+      // microphone the user started independently!
+      if (failedSession > 0 && micStartedBySessionId === failedSession) {
+        micStartedBySessionId = 0;
+        void stopAudio();
+      }
       notify(error, true);
     },
     preview,
   );
-  async function stop() {
+  async function stop(options?: { stopAudio?: boolean }) {
+    const shouldStopAudio = options?.stopAudio ?? true;
     trackingOperation++;
+    trackingSessionId = 0;
     tracking = 'stopped';
     lastFace = null;
     latestFace = null;
     latestTrackingFace = null;
+    latestDetected = false;
+    latestTrackingLost = false;
+    faceDetectionState = 'idle';
     faceStatus = t('studio.trackingStopped');
+    studioTrackingError = '';
     faceInput = {};
     phone = null;
     cancelCalibration();
-    micStarting = false;
-    voiceCalibration = null;
+    if (shouldStopAudio) {
+      micStartedBySessionId = 0;
+      micStarting = false;
+      voiceCalibration = null;
+    }
     publish();
     await Promise.all([
       tracker.stop(),
-      stopAudio(),
+      shouldStopAudio ? stopAudio() : undefined,
       settings.autoStopVirtualCamera ? virtualCamera.stop() : undefined,
     ]);
     publish();
@@ -699,14 +737,16 @@ export function createStudio(
       );
     return vtsError;
   }
-  async function loadModel(load: () => Promise<ModelInfo | null>) {
-    if (modelLoading || disposed) return;
+  async function loadModel(load: () => Promise<ModelInfo | null>): Promise<boolean> {
+    if (modelLoading || disposed) return false;
     modelLoading = true;
     const operation = ++modelOperation;
     publish();
     try {
       const next = await load();
-      if (next) await useModel(next, operation);
+      if (!next) return false;
+      await useModel(next, operation);
+      return !disposed && operation === modelOperation && model?.id === next.id;
     } finally {
       if (operation === modelOperation) {
         modelLoading = false;
@@ -983,20 +1023,29 @@ export function createStudio(
       changed();
     },
     devices,
-    async start() {
-      if (tracking !== 'stopped') return;
+    async start(): Promise<number> {
+      if (tracking !== 'stopped') return 0;
       const operation = ++trackingOperation;
+      const sessionId = ++nextTrackingSessionId;
+      trackingSessionId = sessionId;
+      studioTrackingError = '';
       tracking = 'starting';
       lastFace = null;
       latestFace = null;
       latestTrackingFace = null;
+      latestDetected = false;
+      latestTrackingLost = false;
+      faceDetectionState = 'idle';
       lastFaceAt = 0;
       mapper.reset();
       lastDetectedFaceAt = performance.now();
       publish();
       try {
         const started = await tracker.start(structuredClone(settings));
-        if (!started || disposed || operation !== trackingOperation) return;
+        if (!started || disposed || operation !== trackingOperation) {
+          if (trackingSessionId === sessionId) trackingSessionId = 0;
+          return 0;
+        }
         tracking = 'running';
         if (
           settings.autoStartVirtualCamera &&
@@ -1005,30 +1054,65 @@ export function createStudio(
           !cameraStatus.active
         )
           void virtualCamera.start();
-        if (settings.autoStartMic && !audio.active && !micStarting) void actions.toggleMic();
+        if (settings.autoStartMic && !audio.active && !micStarting) {
+          micStartedBySessionId = sessionId;
+          void actions.toggleMic().catch((err) => {
+            if (micStartedBySessionId === sessionId) micStartedBySessionId = 0;
+            report(err);
+          });
+        }
         publish();
-        await devices();
-        notify(
-          settings.engine === 'openseeface'
-            ? settings.openseefaceMode === 'external'
-              ? t('studio.osfExternalWaiting')
-              : t('studio.osfStarted')
-            : settings.engine === 'nvidia'
-              ? t('studio.nvidiaStarting')
-              : settings.engine === 'phone'
-                ? t('studio.phoneWaiting')
-                : t('studio.trackingStarted'),
-        );
+        // Refresh device labels independently of tracker startup: an enumeration failure must NEVER
+        // mark a running capture backend as stopped, and a late result must check the operation gen!
+        void devices()
+          .catch(() => {
+            if (!disposed && operation === trackingOperation) {
+              notify(t('studio.devicesUnavailable'));
+            }
+          })
+          .then(() => {
+            if (disposed || operation !== trackingOperation) return;
+            notify(
+              settings.engine === 'openseeface'
+                ? settings.openseefaceMode === 'external'
+                  ? t('studio.osfExternalWaiting')
+                  : t('studio.osfStarted')
+                : settings.engine === 'nvidia'
+                  ? t('studio.nvidiaStarting')
+                  : settings.engine === 'phone'
+                    ? t('studio.phoneWaiting')
+                    : t('studio.trackingStarted'),
+            );
+          });
+        return sessionId;
       } catch (error) {
         if (!disposed && operation === trackingOperation) {
           tracking = 'stopped';
+          if (trackingSessionId === sessionId) trackingSessionId = 0;
+          studioTrackingError =
+            error instanceof Error ? error.message : typeof error === 'string' ? error : '';
           publish();
           throw error;
         }
+        return 0;
       }
     },
     async stop() {
-      await stop();
+      await stop({ stopAudio: true });
+      notify(
+        settings.engine === 'openseeface' && settings.openseefaceMode === 'external'
+          ? t('studio.osfStopped')
+          : settings.engine === 'phone'
+            ? t('studio.phoneStopped')
+            : t('studio.cameraReleased'),
+      );
+    },
+    /** Stops ONLY the specified Studio-owned tracking session and any mic it auto-started. */
+    async stopTrackingSession(sessionId: number) {
+      if (sessionId <= 0 || trackingSessionId !== sessionId) return;
+      const shouldStopAudio = micStartedBySessionId === sessionId;
+      if (shouldStopAudio) micStartedBySessionId = 0;
+      await stop({ stopAudio: shouldStopAudio });
       notify(
         settings.engine === 'openseeface' && settings.openseefaceMode === 'external'
           ? t('studio.osfStopped')
@@ -1085,8 +1169,76 @@ export function createStudio(
         2600,
       );
     },
+    calibrateForStudio(
+      targetModelPath: string | null,
+      onStatus?: (message: string, isError?: boolean) => void,
+      onResult?: (neutral: NonNullable<Settings['neutral']>) => void,
+    ) {
+      if (tracking !== 'running' || calibration) return;
+      if (!isFace(lastFace) || performance.now() - lastFaceAt > 250) {
+        const msg = t('studio.noFace');
+        onStatus?.(msg, true);
+        return notify(msg);
+      }
+      const current = (calibration = {
+        mode: 'neutral',
+        after: performance.now() + 1000,
+        samples: [],
+      });
+      const guide = t('studio.calibratingNeutral');
+      onStatus?.(guide, false);
+      notify(guide);
+      calibrationTimer = window.setTimeout(
+        () =>
+          void (async () => {
+            if (calibration !== current) return;
+            calibration = null;
+            notify('');
+            try {
+              const result = sampleCalibration(current.samples, 'neutral');
+              if (targetModelPath && targetModelPath === settings.modelPath) {
+                // Editing the active stage model: update stage calibration & save normally.
+                settings.neutral = result;
+                settings.eyeClosedLeft = settings.eyeClosedRight = null;
+                mapper.reset();
+                await save();
+              } else if (targetModelPath) {
+                // Editing a different library model B while model A is on stage: persist calibration
+                // strictly to model B's profile without mutating model A's neutral/eye endpoints!
+                const existing = readProfile(
+                  Object.hasOwn(settings.profiles, targetModelPath)
+                    ? settings.profiles[targetModelPath]
+                    : null,
+                );
+                settings.profiles[targetModelPath] = {
+                  ...existing,
+                  neutral: result,
+                  eyeClosedLeft: null,
+                  eyeClosedRight: null,
+                };
+                await save();
+              }
+              // For unsaved drafts (`targetModelPath === null`), apply only inside Studio preview!
+              onResult?.(result);
+              onStatus?.('', false);
+              publish();
+            } catch (error) {
+              const msg =
+                error instanceof Error
+                  ? error.message
+                  : typeof error === 'string'
+                    ? error
+                    : t('studio.failed');
+              onStatus?.(msg, true);
+              notify(msg, true);
+            }
+          })(),
+        2600,
+      );
+    },
     async toggleMic() {
       if (audio.active || micStarting) {
+        micStartedBySessionId = 0;
         await stopAudio();
         return notify(t('studio.micOff'));
       }
@@ -1097,7 +1249,7 @@ export function createStudio(
         await audio.start(settings.micDeviceId);
         if (!disposed && operation === micOperation && audio.active) {
           audio.pause(tracking === 'paused');
-          await devices();
+          await devices().catch(() => {});
           notify(t('studio.micOn'));
         }
       } finally {
@@ -1156,18 +1308,16 @@ export function createStudio(
       return stage?.leafDocument ? structuredClone(stage.leafDocument) : null;
     },
     readLiveTracking(): LiveTrackingSample {
-      const now = performance.now();
-      const detected =
-        tracking === 'running' && isFace(lastFace) && now - lastFaceAt < settings.lostDelay * 1000;
-      const trackingLost =
-        tracking === 'running' && now - lastDetectedFaceAt >= settings.lostDelay * 1000;
+      // Return synchronized frame flags and a read-only view of mapping settings (without API key).
+      const safeSettings: Settings = { ...settings, aiApiKey: '' };
       return {
         tracking,
-        detected,
-        trackingLost,
+        detected: latestDetected,
+        trackingLost: latestTrackingLost,
+        audioActive: audio.active,
         face: latestFace,
         trackingFace: latestTrackingFace,
-        settings,
+        settings: safeSettings,
       };
     },
     async loadLeaf2DPackage(entry: ModelInfo): Promise<Leaf2DPackage> {
@@ -1177,27 +1327,57 @@ export function createStudio(
         return new Uint8Array(buf);
       });
     },
-    async saveGeneratedModel(pkg: Leaf2DPackage) {
-      if (sceneBusy || disposed) return;
-      if (!native) return notify(t('studio.aiSaveNeedsDesktop'));
+    async saveGeneratedModel(pkg: Leaf2DPackage): Promise<boolean> {
+      if (sceneBusy || modelLoading || disposed) return false;
+      if (!native) {
+        notify(t('studio.aiSaveNeedsDesktop'));
+        return false;
+      }
       const encoder = new TextEncoder();
       pkg.files.set(pkg.entryFile, encoder.encode(JSON.stringify(pkg.document, null, 2)));
       const files = [...pkg.files.entries()].map(([path, bytes]) => ({
         path,
         dataBase64: uint8ToBase64(bytes),
       }));
-      await loadModel(() => invoke<ModelInfo>('save_leaf2d_model', { files }));
+      return await loadModel(() => invoke<ModelInfo>('save_leaf2d_model', { files }));
     },
-    async replaceGeneratedModel(id: string, pkg: Leaf2DPackage) {
-      if (sceneBusy || disposed) return;
-      if (!native) return notify(t('studio.aiSaveNeedsDesktop'));
+    async replaceGeneratedModel(id: string, pkg: Leaf2DPackage): Promise<boolean> {
+      if (sceneBusy || modelLoading || disposed) return false;
+      if (!native) {
+        notify(t('studio.aiSaveNeedsDesktop'));
+        return false;
+      }
+      const oldEntry = library.find((entry) => entry.id === id);
       const encoder = new TextEncoder();
       pkg.files.set(pkg.entryFile, encoder.encode(JSON.stringify(pkg.document, null, 2)));
       const files = [...pkg.files.entries()].map(([path, bytes]) => ({
         path,
         dataBase64: uint8ToBase64(bytes),
       }));
-      await loadModel(() => invoke<ModelInfo>('replace_leaf2d_model', { id, files }));
+      const saved = await loadModel(async () => {
+        const replaced = await invoke<ModelInfo>('replace_leaf2d_model', { id, files });
+        // Invalidate cached library thumbnails for the replaced model so fresh artwork renders immediately.
+        for (const p of [oldEntry?.path, replaced.path]) {
+          if (p && previews[p]) {
+            if (previews[p].startsWith('blob:')) URL.revokeObjectURL(previews[p]);
+            delete previews[p];
+          }
+        }
+        return replaced;
+      });
+      if (saved) {
+        // Force-reload any scene prop referencing the replaced model so both main stage and props update!
+        const replacedPath = model?.path ?? oldEntry?.path;
+        if (
+          replacedPath &&
+          settings.composition.items.some(
+            (item) => item.kind === 'live2d' && item.source === replacedPath,
+          )
+        ) {
+          await stage?.compose(settings, library, true);
+        }
+      }
+      return saved;
     },
     async exportLeaf2DZip(pkg: Leaf2DPackage): Promise<boolean> {
       const encoder = new TextEncoder();
@@ -1209,12 +1389,13 @@ export function createStudio(
         }));
         return await invoke<boolean>('export_leaf2d_zip', { name: pkg.slug, files });
       }
-      // Browser preview fallback: download the `.leaf2d.json` spec cleanly.
-      const blob = new Blob([JSON.stringify(pkg.document, null, 2)], { type: 'application/json' });
+      // Browser preview: build a genuine, complete, re-importable PKZIP archive containing all layers!
+      const zipBytes = buildStoredZip(pkg.slug, pkg.files.entries());
+      const blob = new Blob([zipBytes], { type: 'application/zip' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = pkg.entryFile;
+      link.download = `${pkg.slug}.zip`;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       return true;
@@ -1807,6 +1988,32 @@ export function createStudio(
       };
     latestFace = face;
     latestTrackingFace = trackingFace;
+    latestDetected =
+      tracking === 'running' && isFace(lastFace) && now - lastFaceAt < settings.lostDelay * 1000;
+    latestTrackingLost =
+      tracking === 'running' && now - lastDetectedFaceAt >= settings.lostDelay * 1000;
+    const nextDetectionState: FaceDetectionState =
+      tracking === 'running'
+        ? latestDetected
+          ? 'detected'
+          : 'lost'
+        : tracking === 'paused'
+          ? 'paused'
+          : 'idle';
+    if (nextDetectionState !== faceDetectionState) {
+      faceDetectionState = nextDetectionState;
+      faceStatus =
+        nextDetectionState === 'detected'
+          ? t('studio.faceDetected')
+          : nextDetectionState === 'lost'
+            ? settings.lostMode === 'hold'
+              ? t('studio.faceLostHold')
+              : t('studio.faceLostNeutral')
+            : nextDetectionState === 'paused'
+              ? t('studio.facePaused')
+              : t('studio.faceIdle');
+      publish();
+    }
     if (stage && failedRevision !== modelRevision) {
       try {
         stage.trackingLost =

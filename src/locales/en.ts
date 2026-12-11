@@ -955,7 +955,7 @@ export default {
     'Splits hair/twin-tails (auto-deduping ribbons), neck, ears, earless head, nose, 6-layer jelly eyes, eyebrows, 4-layer stencil AIUEO mouth, body, and seamless front hair (up to 29 pixel-exact layers).',
   'aiAvatar.apiSettings': 'AI API Settings',
   'aiAvatar.apiPrivacyNote':
-    'Stored locally on this computer and only sent to your configured API endpoint when you click Generate.',
+    'Stored locally on this computer and only sent to your configured API endpoint when you generate, split, or regenerate layers with AI.',
   'aiAvatar.apiKeyLabel': 'API Key',
   'aiAvatar.toggleKeyVisibility': 'Show or hide API key',
   'aiAvatar.modelIdLabel': 'Model ID',
@@ -1179,4 +1179,15 @@ export default {
   'aiAvatar.trackingResumeBtn': 'Resume',
   'aiAvatar.trackingStageHint':
     'Follows live camera or phone tracking to test head turns, blinks, mouth, and hair physics',
+  'aiAvatar.headBadge': 'HEAD',
+  'aiAvatar.savedWithPendingEdits':
+    'Saved earlier edits; you made newer changes during save, so the Studio stayed open.',
+  'aiAvatar.presetForestPrompt':
+    'Adorable anime VTuber girl with chestnut-brown twin-tails tied with green leaf ribbons, emerald eyes, pastel sage knit cardigan over a cream blouse with a rose ribbon bow, warm gentle smile',
+  'aiAvatar.presetCatgirlPrompt':
+    'Cute anime VTuber catgirl with fluffy silver-white bob hair and soft cat ears, starry lavender eyes, cozy oversized midnight-blue hoodie with pastel pink drawstrings, playful sweet closed smile',
+  'aiAvatar.presetSakuraPrompt':
+    'Cheerful anime VTuber girl with soft sakura-pink medium layered hair and small blossom hairclips, bright amber-gold eyes, crisp ivory sailor collar cardigan with ribbon tie, gentle smile',
+  'aiAvatar.presetCyberPrompt':
+    'Stylish anime VTuber streamer with sleek cyan-to-violet gradient hair, glowing headset hairpins, bright turquoise eyes, minimalist white techwear jacket over dark turtleneck, confident smile',
 };

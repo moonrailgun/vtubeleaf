@@ -231,6 +231,8 @@ const initialView = (): StudioView => ({
   inputFps: 0,
   phone: null,
   faceStatus: t('studio.faceIdle'),
+  faceDetectionState: 'idle',
+  studioTrackingError: '',
   bodyStatus: t('tracker.bodyPending'),
   handStatus: t('tracker.handOff'),
   faceInput: {},
@@ -1921,10 +1923,10 @@ export function App() {
               return await a.loadLeaf2DPackage(entry);
             }}
             onSaveNew={async (pkg) => {
-              if (a) await a.saveGeneratedModel(pkg);
+              return a ? await a.saveGeneratedModel(pkg) : false;
             }}
             onReplaceExisting={async (id, pkg) => {
-              if (a) await a.replaceGeneratedModel(id, pkg);
+              return a ? await a.replaceGeneratedModel(id, pkg) : false;
             }}
             onExportZip={async (pkg) => {
               return a ? await a.exportLeaf2DZip(pkg) : false;
@@ -1932,19 +1934,22 @@ export function App() {
             onRegisterDropHandler={(handler) => a?.setStudioDropHandler(handler)}
             trackingState={view.tracking}
             faceStatus={view.faceStatus}
+            faceDetectionState={view.faceDetectionState}
             calibrating={view.calibrating}
             trackingReady={view.ready}
-            trackingError={view.notice.error ? view.notice.message : ''}
+            trackingError={view.studioTrackingError}
             onStartTracking={async () => {
-              if (!a) return;
-              await a.start();
+              return a ? await a.start() : 0;
             }}
-            onStopTracking={async () => {
+            onStopTracking={async (sessionId) => {
               if (!a) return;
-              await a.stop();
+              if (sessionId && sessionId > 0) await a.stopTrackingSession(sessionId);
+              else await a.stop();
             }}
             onResumeTracking={() => a?.pause()}
-            onCalibrateNeutral={() => run(() => a?.calibrate())}
+            onCalibrateNeutral={(targetModelPath, onStatus, onResult) =>
+              a?.calibrateForStudio(targetModelPath, onStatus, onResult)
+            }
             readLiveTracking={() => a?.readLiveTracking() ?? null}
           />
         </StudioErrorBoundary>

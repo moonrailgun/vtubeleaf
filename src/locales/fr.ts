@@ -985,7 +985,7 @@ export default {
     'Sépare cheveux/couettes (sans rubans en double), cou, oreilles, visage nu, nez, yeux gelée en 6 calques, sourcils, bouche AIUEO masquée en 4 calques, corps et frange (jusqu’à 29 calques précis).',
   'aiAvatar.apiSettings': 'Paramètres API IA',
   'aiAvatar.apiPrivacyNote':
-    'Stockée localement et envoyée uniquement à votre endpoint configuré lorsque vous lancez la génération.',
+    'Stockée localement et envoyée uniquement à votre endpoint configuré lors de la génération, du découpage ou de la régénération de calques par IA.',
   'aiAvatar.apiKeyLabel': 'Clé API',
   'aiAvatar.toggleKeyVisibility': 'Afficher ou masquer la clé API',
   'aiAvatar.modelIdLabel': 'ID du modèle',
@@ -1210,4 +1210,15 @@ export default {
   'aiAvatar.trackingResumeBtn': 'Reprendre',
   'aiAvatar.trackingStageHint':
     'Suit votre visage via caméra ou téléphone pour tester tête, clignements, bouche et cheveux',
+  'aiAvatar.headBadge': 'TÊTE',
+  'aiAvatar.savedWithPendingEdits':
+    'Modifications précédentes enregistrées ; des changements plus récents ont été faits pendant la sauvegarde, l’atelier reste ouvert.',
+  'aiAvatar.presetForestPrompt':
+    'Adorable fille VTuber anime aux couettes châtain nouées de rubans feuilles vertes, yeux émeraude, cardigan en maille sauge pastel sur chemisier crème avec nœud rose, sourire doux et chaleureux',
+  'aiAvatar.presetCatgirlPrompt':
+    'Mignonne fille-chat VTuber anime au carré blanc argenté duveteux et douces oreilles de chat, yeux lavande étoilés, sweat ample bleu nuit à cordons rose pastel, sourire fermé espiègle',
+  'aiAvatar.presetSakuraPrompt':
+    'Joyeuse fille VTuber anime aux cheveux mi-longs dégradés rose sakura ornés de petites barrettes florales, yeux ambre doré lumineux, cardigan ivoire à col marin et ruban, sourire tendre',
+  'aiAvatar.presetCyberPrompt':
+    'Streameuse VTuber anime stylée aux cheveux dégradés cyan à violet, barrettes casque lumineuses, yeux turquoise éclatants, veste techwear blanche minimaliste sur col roulé sombre, sourire assuré',
 };

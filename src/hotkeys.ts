@@ -138,7 +138,9 @@ export class Hotkeys {
       event.defaultPrevented ||
       document.hidden ||
       !document.hasFocus() ||
-      editing(event.target)
+      editing(event.target) ||
+      (typeof document.querySelector === 'function' &&
+        document.querySelector('[data-studio-modal="true"]'))
     )
       return;
     // Keep Space/Enter activation working for focused controls.

@@ -863,7 +863,8 @@ export default {
   'aiAvatar.layeredSplitHint':
     '自动精拆后发/双马尾（自动去重发饰）、颈部、双耳、干净脸基座、鼻尖、6 层果冻眼、眉毛、4 层蒙版口腔、身体与无缝前发（最多 29 层）并零偏移自动绑骨。',
   'aiAvatar.apiSettings': 'AI 接口设置',
-  'aiAvatar.apiPrivacyNote': '密钥仅保存在本机，只在你点击生成时直接请求你配置的接口地址。',
+  'aiAvatar.apiPrivacyNote':
+    '密钥仅保存在本机，只在你执行 AI 生成、智能拆层或重新生成单层时直接请求你配置的接口地址。',
   'aiAvatar.apiKeyLabel': 'API Key',
   'aiAvatar.toggleKeyVisibility': '显示或隐藏 API Key',
   'aiAvatar.modelIdLabel': '模型 ID',
@@ -1083,4 +1084,14 @@ export default {
   'aiAvatar.trackingCalibrateBtn': '校准回正',
   'aiAvatar.trackingResumeBtn': '继续面捕',
   'aiAvatar.trackingStageHint': '实时跟随摄像头或手机面捕，测试转头、眨眼、口型与发丝物理',
+  'aiAvatar.headBadge': '头部',
+  'aiAvatar.savedWithPendingEdits': '已保存上一版修改；保存期间有新改动，已为你留在工坊中。',
+  'aiAvatar.presetForestPrompt':
+    '可爱的二次元森系少女，栗棕色双马尾配绿叶蝴蝶结，翠绿大眼睛，浅灰绿针织开衫内搭米白衬衫和玫瑰红领结，温柔微笑',
+  'aiAvatar.presetCatgirlPrompt':
+    '软萌二次元星夜猫耳少女，蓬松银白短发与毛茸茸猫耳，星空淡紫眼眸，宽松午夜蓝卫衣配浅粉抽绳，俏皮闭口微笑',
+  'aiAvatar.presetSakuraPrompt':
+    '元气樱花系二次元学妹，柔和樱花粉中长层次发配小花发夹，明亮琥珀金眼眸，奶白水手领针织外套配蝴蝶结，清甜微笑',
+  'aiAvatar.presetCyberPrompt':
+    '酷飒赛博霓虹二次元主播，利落青紫渐变发色配发光耳机发卡，明亮松石绿眼眸，极简白色机能风夹克内搭深色高领，自信微笑',
 };

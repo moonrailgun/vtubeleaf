@@ -389,7 +389,7 @@ function readMapping(v: unknown): Mapping | undefined {
   };
 }
 
-function readProfile(v: unknown): ModelProfile {
+export function readProfile(v: unknown): ModelProfile {
   const p: ModelProfile = {
     motionMirror: defaults.motionMirror,
     sensitivity: defaults.sensitivity,

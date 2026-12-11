@@ -980,7 +980,7 @@ export default {
     '後ろ髪・ツインテール（装飾重複除去）・首・耳・顔素体・鼻・6層ゼリー目・眉・4層マスク口・体・前髪を最大29層へ精密分離し、ズレなく自動リグします。',
   'aiAvatar.apiSettings': 'AI API 設定',
   'aiAvatar.apiPrivacyNote':
-    'キーはこのパソコン内にのみ保存され、生成を実行したときに指定のエンドポイントへ送信されます。',
+    'キーはこのパソコン内にのみ保存され、AI 生成・パーツ分け・単一レイヤー再生成を実行したときに指定のエンドポイントへ送信されます。',
   'aiAvatar.apiKeyLabel': 'API キー',
   'aiAvatar.toggleKeyVisibility': 'API キーの表示を切り替え',
   'aiAvatar.modelIdLabel': 'モデル ID',
@@ -1202,4 +1202,15 @@ export default {
   'aiAvatar.trackingResumeBtn': '再開',
   'aiAvatar.trackingStageHint':
     'カメラやスマホの顔トラッキングで頭の動き・まばたき・口・髪揺れを確認できます',
+  'aiAvatar.headBadge': '頭部',
+  'aiAvatar.savedWithPendingEdits':
+    '前の編集を保存しました。保存中に行った新しい変更が残っているためスタジオを開いたままにします。',
+  'aiAvatar.presetForestPrompt':
+    '栗色のツインテールに緑の葉リボンを結んだ可愛いアニメ調VTuber少女、エメラルドグリーンの瞳、クリーム色のブラウスにローズリボンと淡いセージ色のニットカーディガン、優しい笑顔',
+  'aiAvatar.presetCatgirlPrompt':
+    'ふわふわの銀白ボブと柔らかい猫耳を持つ可愛い猫耳VTuber、星のようなラベンダー色の瞳、ピンクの紐が付いたゆったりミッドナイトブルーのパーカー、甘くいたずらっぽい閉じた笑顔',
+  'aiAvatar.presetSakuraPrompt':
+    'やわらかな桜ピンクのミディアムレイヤー髪に小さな花ピンを付けた元気なアニメ調VTuber少女、明るい琥珀色の瞳、リボン付きのアイボリーセーラーカーディガン、穏やかな笑顔',
+  'aiAvatar.presetCyberPrompt':
+    'シアンからバイオレットのグラデーション髪と光るヘッドセット風ピンを持つスタイリッシュなVTuber、鮮やかなターコイズの瞳、暗いタートルネックに白いミニマルテックウェアジャケット、自信に満ちた笑顔',
 };

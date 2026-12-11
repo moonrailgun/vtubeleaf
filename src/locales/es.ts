@@ -984,7 +984,7 @@ export default {
     'Separa cabello/coletas (sin lazos duplicados), cuello, orejas, rostro limpio, nariz, ojos gelatina de 6 capas, cejas, boca AIUEO con máscara de 4 capas, cuerpo y flequillo (hasta 29 capas precisas).',
   'aiAvatar.apiSettings': 'Ajustes de API IA',
   'aiAvatar.apiPrivacyNote':
-    'Se guarda localmente y solo se envía al endpoint configurado al pulsar Generar.',
+    'Se guarda localmente y solo se envía al endpoint configurado al generar, separar o regenerar capas con IA.',
   'aiAvatar.apiKeyLabel': 'Clave de API',
   'aiAvatar.toggleKeyVisibility': 'Mostrar u ocultar la clave de API',
   'aiAvatar.modelIdLabel': 'ID del modelo',
@@ -1207,4 +1207,15 @@ export default {
   'aiAvatar.trackingResumeBtn': 'Reanudar',
   'aiAvatar.trackingStageHint':
     'Sigue tu rostro en tiempo real con cámara o teléfono para probar giros, parpadeo, boca y cabello',
+  'aiAvatar.headBadge': 'CABEZA',
+  'aiAvatar.savedWithPendingEdits':
+    'Se guardó la versión anterior; hiciste cambios nuevos durante el guardado, así que el estudio permanece abierto.',
+  'aiAvatar.presetForestPrompt':
+    'Adorable chica VTuber anime con coletas castañas atadas con lazos de hoja verde, ojos esmeralda, cárdigan de punto salvia pastel sobre blusa crema con lazo rosa, sonrisa cálida y dulce',
+  'aiAvatar.presetCatgirlPrompt':
+    'Tierna chica gato VTuber anime con cabello bob blanco plateado esponjoso y orejas de gato suaves, ojos lavanda estrellados, sudadera azul medianoche holgada con cordones rosa pastel, sonrisa cerrada juguetona',
+  'aiAvatar.presetSakuraPrompt':
+    'Alegre chica VTuber anime con cabello medio a capas rosa sakura y pequeñas horquillas de flor, ojos ámbar dorado brillantes, cárdigan marfil de cuello marinero con lazo, sonrisa gentil',
+  'aiAvatar.presetCyberPrompt':
+    'Estilosa streamer VTuber anime con cabello degradado de cian a violeta, horquillas luminosas de auriculares, ojos turquesa brillantes, chaqueta techwear blanca minimalista sobre cuello alto oscuro, sonrisa segura',
 };
