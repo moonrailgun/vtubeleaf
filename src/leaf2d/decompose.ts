@@ -17,6 +17,8 @@ export type FacialDecompositionResult = {
   layers: ExtractedRgbaLayer[];
   /** Pixel-exact facial landmarks measured directly from the extracted feature masks. */
   landmarks: DetectedFacialLandmarks;
+  /** Aligned & exposure-normalized blank head matching `headFull`'s coordinate frame. */
+  alignedHeadBlank?: Uint8ClampedArray<ArrayBuffer>;
   /** True if 3-layer eyes (sclera + iris + lashes) were cleanly extracted. */
   hasLayeredEyes: boolean;
   /** True if artist-drawn closed-eye eyelash arcs were cleanly extracted. */
@@ -556,19 +558,90 @@ export function extractFineFacialLayers(options: {
   headEyesClosed?: Uint8ClampedArray;
   headMouthOpen?: Uint8ClampedArray;
 }): FacialDecompositionResult | null {
-  const { width, height, headFull, headBlank, headNoIris, headEyesClosed, headMouthOpen } = options;
+  const { width, height, headFull, headNoIris, headEyesClosed, headMouthOpen } = options;
+  const rawHeadBlank = options.headBlank;
   const total = width * height;
-  if (headFull.length !== total * 4 || headBlank.length !== total * 4) return null;
+  if (headFull.length !== total * 4 || rawHeadBlank.length !== total * 4) return null;
 
-  // 1. Erode the matted `headBlank` opaque silhouette so outer contour / ear-edge jitter is ignored.
-  const opaque = new Uint8Array(total);
+  // 0. Register `headBlank` to `headFull`'s coordinate frame (correcting small integer shifts and
+  //    global exposure offset on unchanged skin/silhouette regions) so `headFull` stays the canonical
+  //    coordinate reference!
+  const blankReg = alignVariantToReference(
+    rawHeadBlank,
+    headFull,
+    width,
+    height,
+    new Uint8Array(total),
+    8,
+  );
+  const alignedBlankRaw = blankReg.aligned;
+
+  // 1. Erode `headFull`'s opaque silhouette as the authoritative interior reference so transparent
+  //    holes in `headBlank` over opaque facial features (neutral mouth/brow) CANNOT hide missing art!
+  const fullOpaque = new Uint8Array(total);
+  const blankOpaque = new Uint8Array(total);
   for (let i = 0; i < total; i++) {
-    if (headBlank[i * 4 + 3] > 180) opaque[i] = 1;
+    if (headFull[i * 4 + 3] > 180) fullOpaque[i] = 1;
+    if (alignedBlankRaw[i * 4 + 3] > 180) blankOpaque[i] = 1;
   }
   const erodeR = clamp(Math.round(Math.min(width, height) * 0.014), 6, 16);
-  const interior = erodeMask(opaque, width, height, erodeR);
+  const fullInterior = erodeMask(fullOpaque, width, height, erodeR);
+  const interior = erodeMask(blankOpaque, width, height, erodeR);
 
-  // 2. Compute per-pixel RGB Euclidean diff between headFull & headBlank.
+  // Reject `headBlank` if it contains a transparent cutout patch inside `headFull`'s face interior
+  // (which would erase the neutral mouth/brow from both `head` and diff extraction!).
+  let blankHolePx = 0;
+  let fullInteriorCnt = 0;
+  for (let i = 0; i < total; i++) {
+    if (!fullInterior[i]) continue;
+    fullInteriorCnt++;
+    if (alignedBlankRaw[i * 4 + 3] < 128) blankHolePx++;
+  }
+  if (fullInteriorCnt < 400 || blankHolePx >= 12) {
+    return null;
+  }
+
+  // Estimate global exposure shift `(dr, dg, db)` between `alignedBlankRaw` and `headFull` using
+  // median RGB difference across the interior (unchanged skin covers >65% of the head interior!).
+  const blankOff = { dr: 0, dg: 0, db: 0 };
+  {
+    const drs: number[] = [];
+    const dgs: number[] = [];
+    const dbs: number[] = [];
+    for (let i = 0; i < total; i += 2) {
+      if (!interior[i] || !fullInterior[i]) continue;
+      const idx = i * 4;
+      drs.push(alignedBlankRaw[idx] - headFull[idx]);
+      dgs.push(alignedBlankRaw[idx + 1] - headFull[idx + 1]);
+      dbs.push(alignedBlankRaw[idx + 2] - headFull[idx + 2]);
+    }
+    if (drs.length >= 64) {
+      drs.sort((a, b) => a - b);
+      dgs.sort((a, b) => a - b);
+      dbs.sort((a, b) => a - b);
+      const mid = drs.length >> 1;
+      const candDr = drs[mid];
+      const candDg = dgs[mid];
+      const candDb = dbs[mid];
+      if (Math.hypot(candDr, candDg, candDb) <= 36) {
+        blankOff.dr = candDr;
+        blankOff.dg = candDg;
+        blankOff.db = candDb;
+      }
+    }
+  }
+  const headBlank = new Uint8ClampedArray(total * 4);
+  for (let i = 0; i < total; i++) {
+    const idx = i * 4;
+    const a = alignedBlankRaw[idx + 3];
+    if (a === 0) continue;
+    headBlank[idx] = clamp(Math.round(alignedBlankRaw[idx] - blankOff.dr), 0, 255);
+    headBlank[idx + 1] = clamp(Math.round(alignedBlankRaw[idx + 1] - blankOff.dg), 0, 255);
+    headBlank[idx + 2] = clamp(Math.round(alignedBlankRaw[idx + 2] - blankOff.db), 0, 255);
+    headBlank[idx + 3] = a;
+  }
+
+  // 2. Compute per-pixel RGB Euclidean diff between headFull & normalized headBlank.
   const diffHB = new Float32Array(total);
   const rawMask = new Uint8Array(total);
   for (let i = 0; i < total; i++) {
@@ -1098,14 +1171,22 @@ export function extractFineFacialLayers(options: {
             (headFull[fIdx] * 0.299 + headFull[fIdx + 1] * 0.587 + headFull[fIdx + 2] * 0.114) /
             255;
           if (gy <= upperLashCutY && fLum < 0.44 && diffHB[gp] > 24) {
-            upperLashTotal++;
-            const nLum =
-              (localNoIris[s4] * 0.299 +
-                localNoIris[s4 + 1] * 0.587 +
-                localNoIris[s4 + 2] * 0.114) /
-              255;
-            if (nLum < 0.54 && localDiffIB[sp] > 18) upperLashRetained++;
-            if (localDiffHI[sp] > 36) upperLashDrifted++;
+            const nr = localNoIris[s4];
+            const ng = localNoIris[s4 + 1];
+            const nb = localNoIris[s4 + 2];
+            const nLum = (nr * 0.299 + ng * 0.587 + nb * 0.114) / 255;
+            const nMax = Math.max(nr, ng, nb);
+            const nMin = Math.min(nr, ng, nb);
+            const nSat = nMax > 0 ? (nMax - nMin) / nMax : 0;
+            // Exclude intentionally removed dark iris pixels that `headNoIris` replaced with clean
+            // white sclera (`nLum > 0.78 && nSat < 0.16`) so dark/black irises and genuine lower
+            // lashes never trip the upper-lash drift guard!
+            const replacedByCleanSclera = nLum > 0.78 && nSat < 0.16 && localDiffIB[sp] > 16;
+            if (!replacedByCleanSclera) {
+              upperLashTotal++;
+              if (nLum < 0.54 && localDiffIB[sp] > 18) upperLashRetained++;
+              if (localDiffHI[sp] > 36) upperLashDrifted++;
+            }
           }
         }
       }
@@ -1114,7 +1195,40 @@ export function extractFineFacialLayers(options: {
         missingNoIrisCnt / eyeSolidCnt <= 0.08 &&
         (upperLashTotal < 8 ||
           (upperLashRetained / upperLashTotal >= 0.55 &&
-            upperLashDrifted / upperLashTotal <= 0.25));
+            upperLashDrifted / upperLashTotal <= 0.28));
+
+      // Repair small transparent pinholes inside `localNoIris` from intact bright sclera/eye pixels
+      // in `headFull` so valid sclera never turns transparent due to a tiny cutout hole!
+      if (noIrisEyeValid && missingNoIrisCnt > 0) {
+        for (let y = 0; y < rh; y++) {
+          const gy = y0 + y;
+          for (let x = 0; x < rw; x++) {
+            const sp = y * rw + x;
+            if (!eyeSolid[sp]) continue;
+            const s4 = sp * 4;
+            if (localNoIris[s4 + 3] >= 128) continue;
+            const gp = gy * width + (x0 + x);
+            const fIdx = gp * 4;
+            if (headFull[fIdx + 3] >= 128) {
+              const r = headFull[fIdx];
+              const g = headFull[fIdx + 1];
+              const b = headFull[fIdx + 2];
+              localNoIris[s4] = r;
+              localNoIris[s4 + 1] = g;
+              localNoIris[s4 + 2] = b;
+              localNoIris[s4 + 3] = headFull[fIdx + 3];
+              localDiffHI[sp] = 0;
+              if (headBlank[fIdx + 3] >= 128) {
+                localDiffIB[sp] = Math.hypot(
+                  r - headBlank[fIdx],
+                  g - headBlank[fIdx + 1],
+                  b - headBlank[fIdx + 2],
+                );
+              }
+            }
+          }
+        }
+      }
 
       if (noIrisEyeValid) {
         // 5a. Build an INDEPENDENT sclera boundary strictly from `headNoIris` (bright neutral/cool
@@ -1613,6 +1727,10 @@ export function extractFineFacialLayers(options: {
           let validWin = 0;
           let changedVsFull = 0;
           let eyeCorePx = 0;
+          let openScleraPx = 0;
+          let closedScleraPx = 0;
+          let cMinY = height;
+          let cMaxY = -1;
           for (let y = cy0; y <= cy1; y++) {
             const row = y * width;
             for (let x = cx0; x <= cx1; x++) {
@@ -1627,23 +1745,56 @@ export function extractFineFacialLayers(options: {
               if (diffCB[gp] > 16) {
                 cRaw[gp] = 1;
                 cCount++;
+                if (y < cMinY) cMinY = y;
+                if (y > cMaxY) cMaxY = y;
+                const cr = closedNorm[idx];
+                const cg = closedNorm[idx + 1];
+                const cb = closedNorm[idx + 2];
+                const cLum = (cr * 0.299 + cg * 0.587 + cb * 0.114) / 255;
+                const cMax = Math.max(cr, cg, cb);
+                const cMin = Math.min(cr, cg, cb);
+                const cSat = cMax > 0 ? (cMax - cMin) / cMax : 0;
+                if (cLum > 0.84 && cSat < 0.12) closedScleraPx++;
               }
               if (labels[gp] === comp.id && rawMask[gp]) {
                 eyeCorePx++;
+                const fr = headFull[idx];
+                const fg = headFull[idx + 1];
+                const fb = headFull[idx + 2];
+                const fLum = (fr * 0.299 + fg * 0.587 + fb * 0.114) / 255;
+                const fMax = Math.max(fr, fg, fb);
+                const fMin = Math.min(fr, fg, fb);
+                const fSat = fMax > 0 ? (fMax - fMin) / fMax : 0;
+                if (fLum > 0.84 && fSat < 0.12) openScleraPx++;
                 const dFull = Math.hypot(
-                  closedNorm[idx] - headFull[idx],
-                  closedNorm[idx + 1] - headFull[idx + 1],
-                  closedNorm[idx + 2] - headFull[idx + 2],
+                  closedNorm[idx] - fr,
+                  closedNorm[idx + 1] - fg,
+                  closedNorm[idx + 2] - fb,
                 );
                 if (dFull > 18) changedVsFull++;
               }
             }
           }
-          // Reject incomplete transparent holes, unchanged neutral eyes, or window-filling exposure blobs!
+          // Reject incomplete holes, unchanged neutral eyes, window blobs, AND shifted/recolored
+          // OPEN eyes (which still retain open white sclera and full open-eye height instead of a
+          // collapsed closed-lid stroke!).
+          const openEyeH = Math.max(8, comp.y1 - comp.y0 + 1);
+          const closedH = cMaxY >= cMinY ? cMaxY - cMinY + 1 : 0;
+          const stillHasOpenSclera =
+            openScleraPx >= 20 && closedScleraPx > Math.max(10, openScleraPx * 0.35);
+          const stillFullOpenShape =
+            closedH >= openEyeH * 0.85 && eyeCorePx > 30 && cCount >= eyeCorePx * 0.82;
           const hasHole = validWin > 0 && holeCnt / validWin > 0.08;
           const isUnchangedEye = eyeCorePx > 20 && changedVsFull / eyeCorePx < 0.22;
           const isWindowBlob = cCount / winArea > 0.62;
-          if (cCount >= 24 && !hasHole && !isUnchangedEye && !isWindowBlob) {
+          if (
+            cCount >= 24 &&
+            !hasHole &&
+            !isUnchangedEye &&
+            !isWindowBlob &&
+            !stillHasOpenSclera &&
+            !stillFullOpenShape
+          ) {
             const closedRgba = buildCleanDiffRgba({
               width,
               height,
@@ -1822,7 +1973,39 @@ export function extractFineFacialLayers(options: {
       }
       const moDil = dilateMask(moRaw, width, height, 2);
       const moComps = findComponents(moDil, width, height, Math.max(40, minPartPx));
-      const bestMo = moComps.components[0];
+      // Require spatial agreement with the neutral mouth (when available) so a stray cheek mark
+      // or artifact elsewhere in the search window can NEVER hijack lip-sync!
+      const matchingMoComps = mouthComp
+        ? moComps.components.filter((c) => {
+            const padX = Math.max(6, Math.round((mouthComp.x1 - mouthComp.x0 + 1) * 0.25));
+            const padY = Math.max(6, Math.round((mouthComp.y1 - mouthComp.y0 + 1) * 0.7));
+            return (
+              c.x1 >= mouthComp.x0 - padX &&
+              c.x0 <= mouthComp.x1 + padX &&
+              c.y1 >= mouthComp.y0 - padY &&
+              c.y0 <= mouthComp.y1 + padY
+            );
+          })
+        : moComps.components.filter((c) => Math.abs(c.cx - faceCx) <= eyeSpan * 0.35);
+      const bestMo = matchingMoComps[0];
+      let compChangedVsFull = 0;
+      if (bestMo) {
+        for (let y = bestMo.y0; y <= bestMo.y1; y++) {
+          const row = y * width;
+          for (let x = bestMo.x0; x <= bestMo.x1; x++) {
+            const gp = row + x;
+            if (moComps.labels[gp] !== bestMo.id) continue;
+            const idx = gp * 4;
+            if (mouthNorm[idx + 3] < 128 || headFull[idx + 3] < 128) continue;
+            const dFull = Math.hypot(
+              mouthNorm[idx] - headFull[idx],
+              mouthNorm[idx + 1] - headFull[idx + 1],
+              mouthNorm[idx + 2] - headFull[idx + 2],
+            );
+            if (dFull > 18) compChangedVsFull++;
+          }
+        }
+      }
       const hasHole = validWin > 0 && holeCnt / validWin > 0.08;
       const minFullChange = Math.max(24, Math.round((mouthComp?.count ?? 20) * 0.45));
       const isWindowBlob =
@@ -1842,6 +2025,7 @@ export function extractFineFacialLayers(options: {
         bestMo &&
         !hasHole &&
         !isWindowBlob &&
+        compChangedVsFull >= minFullChange &&
         changedVsFull >= minFullChange &&
         hasOpenGeometry
       ) {
@@ -1885,6 +2069,7 @@ export function extractFineFacialLayers(options: {
         let cavBSum = 0;
         let cavColorCount = 0;
 
+        const whiteInteriorMask = new Uint8Array(total);
         for (let y = bestMo.y0; y <= bestMo.y1; y++) {
           const row = y * width;
           for (let x = bestMo.x0; x <= bestMo.x1; x++) {
@@ -1902,9 +2087,12 @@ export function extractFineFacialLayers(options: {
             if (isPink) pinkAllMask[gp] = 1;
             if (!moInterior[gp]) continue;
             cavityCount++;
-            if (lum > 0.78 && sat < 0.22 && y <= midMoY + 4) {
-              teethMask[gp] = 1;
-              teethCount++;
+            if (lum > 0.74 && sat < 0.24) {
+              whiteInteriorMask[gp] = 1;
+              if (lum > 0.78 && sat < 0.22 && y <= midMoY + 4) {
+                teethMask[gp] = 1;
+                teethCount++;
+              }
             } else if (isPink && y >= midMoY - 4) {
               pinkInteriorMask[gp] = 1;
             } else {
@@ -1916,11 +2104,84 @@ export function extractFineFacialLayers(options: {
           }
         }
 
-        // Exclude exterior-connected lipstick rim pixels from tongue candidates: flood-fill pink
-        // pixels starting from the outer perimeter of `moFilled` (`moFilled && !moInterior`).
-        // True tongues sit inside the dark mouth cavity and do NOT form a continuous pink outer lip ring!
+        // Grow each upper-tooth seed downward through connected white pixels so a long canine/fang
+        // stays intact on `mouthTeeth` instead of being sliced in half at `midMoY + 4`!
+        if (teethCount > 0) {
+          const tq = new Int32Array(total);
+          let tqh = 0;
+          let tqt = 0;
+          for (let y = bestMo.y0; y <= bestMo.y1; y++) {
+            const row = y * width;
+            for (let x = bestMo.x0; x <= bestMo.x1; x++) {
+              if (teethMask[row + x]) tq[tqt++] = row + x;
+            }
+          }
+          while (tqh < tqt) {
+            const p = tq[tqh++];
+            const px = p % width;
+            const py = (p - px) / width;
+            const nbs = [
+              px > bestMo.x0 ? p - 1 : -1,
+              px < bestMo.x1 ? p + 1 : -1,
+              py > bestMo.y0 ? p - width : -1,
+              py < bestMo.y1 ? p + width : -1,
+            ];
+            for (let k = 0; k < 4; k++) {
+              const np = nbs[k];
+              if (np < 0 || teethMask[np] || !whiteInteriorMask[np]) continue;
+              teethMask[np] = 1;
+              teethCount++;
+              tq[tqt++] = np;
+            }
+          }
+        }
+
+        // Exclude exterior-connected lipstick rim pixels from tongue candidates:
+        // flood from the outer rim (`!moInterior`), stepping across dark outer lip outline pixels
+        // (`lum < 0.42`) so a pink lipstick ring enclosed by a dark lip outline is recognized as
+        // lipstick rim (NOT a tongue)!
         const exteriorLipMask = new Uint8Array(total);
         {
+          const outlineBorder = new Uint8Array(total);
+          const oq = new Int32Array(total);
+          let oqh = 0;
+          let oqt = 0;
+          for (let y = bestMo.y0; y <= bestMo.y1; y++) {
+            const row = y * width;
+            for (let x = bestMo.x0; x <= bestMo.x1; x++) {
+              const gp = row + x;
+              if (moFilled[gp] && !moInterior[gp]) {
+                outlineBorder[gp] = 1;
+                oq[oqt++] = gp;
+              }
+            }
+          }
+          while (oqh < oqt) {
+            const p = oq[oqh++];
+            const px = p % width;
+            const py = (p - px) / width;
+            const nbs = [
+              px > bestMo.x0 ? p - 1 : -1,
+              px < bestMo.x1 ? p + 1 : -1,
+              py > bestMo.y0 ? p - width : -1,
+              py < bestMo.y1 ? p + width : -1,
+            ];
+            for (let k = 0; k < 4; k++) {
+              const np = nbs[k];
+              if (np < 0 || outlineBorder[np] || !moFilled[np]) continue;
+              const nIdx = np * 4;
+              const lum =
+                (mouthNorm[nIdx] * 0.299 +
+                  mouthNorm[nIdx + 1] * 0.587 +
+                  mouthNorm[nIdx + 2] * 0.114) /
+                255;
+              if (lum < 0.38) {
+                outlineBorder[np] = 1;
+                oq[oqt++] = np;
+              }
+            }
+          }
+
           const q = new Int32Array(total);
           let qh = 0;
           let qt = 0;
@@ -1928,7 +2189,15 @@ export function extractFineFacialLayers(options: {
             const row = y * width;
             for (let x = bestMo.x0; x <= bestMo.x1; x++) {
               const gp = row + x;
-              if (pinkAllMask[gp] && !moInterior[gp]) {
+              if (!pinkAllMask[gp]) continue;
+              const touchesOutline =
+                !moInterior[gp] ||
+                (x > bestMo.x0 && outlineBorder[gp - 1]) ||
+                (x < bestMo.x1 && outlineBorder[gp + 1]) ||
+                (y > bestMo.y0 && outlineBorder[gp - width]) ||
+                (y < bestMo.y1 && outlineBorder[gp + width]);
+              // Pink pixels along the upper lip or touching the outer lip border belong to lipstick.
+              if (touchesOutline || y < midMoY - 3) {
                 exteriorLipMask[gp] = 1;
                 q[qt++] = gp;
               }
@@ -2121,6 +2390,7 @@ export function extractFineFacialLayers(options: {
   return {
     layers,
     landmarks,
+    alignedHeadBlank: headBlank,
     hasLayeredEyes,
     hasClosedEyeLayers,
     hasOpenMouthLayer,
@@ -2225,7 +2495,8 @@ function inpaintHoleRegion(
         rgba[idx] = Math.round(tmpR[p]);
         rgba[idx + 1] = Math.round(tmpG[p]);
         rgba[idx + 2] = Math.round(tmpB[p]);
-        rgba[idx + 3] = 255;
+        // Preserve existing translucent watercolor skin alpha rather than forcing opaque 255.
+        rgba[idx + 3] = rgba[idx + 3] > 0 ? rgba[idx + 3] : 255;
         known[p] = 1;
       }
     }
@@ -2256,17 +2527,16 @@ export function computeReconstructionFidelity(
     const idx = i * 4;
     const ra = referenceRgba[idx + 3];
     const ca = compositeRgba[idx + 3];
-    if (ra < 40 && ca < 40) continue;
+    if (ra === 0 && ca === 0) continue;
     fgCount++;
-    const da = Math.abs(ra - ca) / 255;
-    if (ra < 40 || ca < 40) {
-      errorSum += Math.min(1, da * 0.85);
-    } else {
-      const dr = Math.abs(referenceRgba[idx] - compositeRgba[idx]);
-      const dg = Math.abs(referenceRgba[idx + 1] - compositeRgba[idx + 1]);
-      const db = Math.abs(referenceRgba[idx + 2] - compositeRgba[idx + 2]);
-      errorSum += Math.min(1, (dr + dg + db) / (3 * 90) + da * 0.35);
-    }
+    // Continuous premultiplied RGB + alpha loss (zero artificial step jump across any alpha threshold!).
+    const raN = ra / 255;
+    const caN = ca / 255;
+    const da = Math.abs(raN - caN);
+    const pr = Math.abs(referenceRgba[idx] * raN - compositeRgba[idx] * caN);
+    const pg = Math.abs(referenceRgba[idx + 1] * raN - compositeRgba[idx + 1] * caN);
+    const pb = Math.abs(referenceRgba[idx + 2] * raN - compositeRgba[idx + 2] * caN);
+    errorSum += Math.min(1, (pr + pg + pb) / (3 * 90) + da * 0.6);
   }
   if (fgCount === 0) return 0;
   return Number(clamp((1 - errorSum / fgCount) * 100, 0, 100).toFixed(1));
@@ -2412,11 +2682,23 @@ export function splitBackHairLayers(
       const keepFromRight = hasRightTail ? 1 - smoothstep01(rx + fR, rx + fR + 3, x) : 1;
       const wC = clamp(Math.max(Math.min(keepFromLeft, keepFromRight), skullSupport), 0, 1);
 
-      if (wC > 0.02) {
+      const tailW = Math.max(wL, wR);
+      // For opaque source hair (`a >= 245`), keep FULL 1.0 backing across the feathered root so
+      // source-over has zero 0.75 seam; for fractional translucent edges (`a < 245`), partition alpha
+      // cleanly so neutral source-over preserves the exact original fractional alpha!
+      let outAlphaC = Math.round(a * wC);
+      if (a < 245 && wC > 0.02 && tailW > 0.02) {
+        const aTarget = a / 255;
+        const aTail = clamp(aTarget * tailW, 0, 0.999);
+        const neededBack = clamp((aTarget - aTail) / Math.max(1e-4, 1 - aTail), 0, aTarget);
+        outAlphaC = Math.round(neededBack * 255 * wC);
+      }
+
+      if (wC > 0.02 && outAlphaC > 0) {
         centerOut[idx] = rgba[idx];
         centerOut[idx + 1] = rgba[idx + 1];
         centerOut[idx + 2] = rgba[idx + 2];
-        centerOut[idx + 3] = Math.round(a * wC);
+        centerOut[idx + 3] = outAlphaC;
       }
       if (leftOut && wL > 0.02) {
         leftOut[idx] = rgba[idx];
@@ -2480,12 +2762,13 @@ export function splitFrontHairLayers(
     if (rgba[i * 4 + 3] > 30) mask[i] = 1;
   }
   const { labels, components } = findComponents(mask, width, height, 60);
-  if (components.length < 3) {
+  if (components.length < 2) {
     // Continuous seamless front hair mesh (zero artificial vertical cut line!).
     return [{ id: 'bangs', name: 'Front Hair & Bangs', role: 'bangs', rgba, width, height }];
   }
 
-  // Classify genuinely disconnected lower-left / lower-right side strands separately from central bangs.
+  // Classify genuinely disconnected lower-left / lower-right side strands independently so even
+  // asymmetric one-sided locks get their own layer controls!
   const sideLIds = new Set<number>();
   const sideRIds = new Set<number>();
   const mainId = components[0].id;
@@ -2494,7 +2777,7 @@ export function splitFrontHairLayers(
     if (c.y1 > eyeY + 12 && c.cx < cx - eyeSpan * 0.55) sideLIds.add(c.id);
     else if (c.y1 > eyeY + 12 && c.cx > cx + eyeSpan * 0.55) sideRIds.add(c.id);
   }
-  if (!sideLIds.size || !sideRIds.size) {
+  if (!sideLIds.size && !sideRIds.size) {
     return [{ id: 'bangs', name: 'Front Hair & Bangs', role: 'bangs', rgba, width, height }];
   }
 
@@ -2529,30 +2812,53 @@ export function splitFrontHairLayers(
   }
 
   const bangsOut = new Uint8ClampedArray(rgba.length);
-  const sideLOut = new Uint8ClampedArray(rgba.length);
-  const sideROut = new Uint8ClampedArray(rgba.length);
+  const sideLOut = sideLIds.size ? new Uint8ClampedArray(rgba.length) : null;
+  const sideROut = sideRIds.size ? new Uint8ClampedArray(rgba.length) : null;
   for (let i = 0; i < total; i++) {
     const idx = i * 4;
     if (rgba[idx + 3] === 0) continue;
     const cid = expandedLabels[i];
-    const target = sideLIds.has(cid) ? sideLOut : sideRIds.has(cid) ? sideROut : bangsOut;
+    const target =
+      sideLOut && sideLIds.has(cid)
+        ? sideLOut
+        : sideROut && sideRIds.has(cid)
+          ? sideROut
+          : bangsOut;
     target[idx] = rgba[idx];
     target[idx + 1] = rgba[idx + 1];
     target[idx + 2] = rgba[idx + 2];
     target[idx + 3] = rgba[idx + 3];
   }
-  return [
-    { id: 'hair_side_l', name: 'Left Side Hair', role: 'hairSideL', rgba: sideLOut, width, height },
-    {
+  const outLayers: ExtractedRgbaLayer[] = [];
+  if (sideLOut) {
+    outLayers.push({
+      id: 'hair_side_l',
+      name: 'Left Side Hair',
+      role: 'hairSideL',
+      rgba: sideLOut,
+      width,
+      height,
+    });
+  }
+  if (sideROut) {
+    outLayers.push({
       id: 'hair_side_r',
       name: 'Right Side Hair',
       role: 'hairSideR',
       rgba: sideROut,
       width,
       height,
-    },
-    { id: 'bangs', name: 'Front Bangs', role: 'bangs', rgba: bangsOut, width, height },
-  ];
+    });
+  }
+  outLayers.push({
+    id: 'bangs',
+    name: 'Front Bangs',
+    role: 'bangs',
+    rgba: bangsOut,
+    width,
+    height,
+  });
+  return outLayers;
 }
 
 /**
@@ -2629,13 +2935,21 @@ export function decomposeHeadBaseParts(
           }
         }
       }
-      // Require a plausible central nose component (or tightly paired nostril dots) near `faceCx`
-      // so widely separated cheek freckles are never mistaken for a moving nose!
+      // Require a plausible central nose component (or tightly paired nostril dots) near `(faceCx, idealNoseY)`
+      // scoring anatomical vertical placement + size + horizontal centering so a high centered freckle
+      // never beats the real nose!
       const noseComps = findComponents(noseRaw, width, height, 3);
-      const maxCenterOffset = Math.max(7, eyeSpan * 0.11);
+      const maxCenterOffset = Math.max(7, eyeSpan * 0.14);
+      const idealNoseY = eyeY + (mouthY - eyeY) * 0.56;
+      const scoreNoseComp = (c: MaskComponent) => {
+        const dxN = Math.abs(c.cx - faceCx) / Math.max(6, eyeSpan * 0.12);
+        const dyN = Math.abs(c.cy - idealNoseY) / Math.max(8, (mouthY - eyeY) * 0.35);
+        const sizeBoost = Math.min(2.2, Math.sqrt(c.count) / 3.5);
+        return sizeBoost / (1 + dxN * dxN * 0.7 + dyN * dyN * 1.4);
+      };
       const centralCandidates = noseComps.components
         .filter((c) => Math.abs(c.cx - faceCx) <= maxCenterOffset)
-        .sort((a, b) => Math.abs(a.cx - faceCx) - Math.abs(b.cx - faceCx) || b.count - a.count);
+        .sort((a, b) => scoreNoseComp(b) - scoreNoseComp(a));
       const acceptedNoseIds = new Set<number>();
       let acceptedPx = 0;
       if (centralCandidates.length > 0) {
@@ -2680,6 +2994,7 @@ export function decomposeHeadBaseParts(
             if (!noseExtractZone[gp]) continue;
             const idx = gp * 4;
             if (headRgba[idx + 3] < 180) continue;
+            const origAlpha = headRgba[idx + 3];
             const d = Math.hypot(
               headRgba[idx] - medR,
               headRgba[idx + 1] - medG,
@@ -2699,7 +3014,9 @@ export function decomposeHeadBaseParts(
               noseRgba[idx] = r;
               noseRgba[idx + 1] = g;
               noseRgba[idx + 2] = b;
-              noseRgba[idx + 3] = Math.round(a * 255);
+              // Scale extracted nose alpha by source skin coverage so translucent watercolor artwork
+              // doesn't get boosted to alpha 255!
+              noseRgba[idx + 3] = Math.round(a * origAlpha);
               if (d > 11 || acceptedMask[gp]) noseHole[gp] = 1;
             }
           }
@@ -2768,8 +3085,28 @@ export function decomposeHeadBaseParts(
   }
   const skinMedLum = (skinMedR * 0.299 + skinMedG * 0.587 + skinMedB * 0.114) / 255;
 
-  // 2. Separate Ears (`earL`, `earR`) independently behind `head` when genuine skin-colored ear lobes
-  //    protrude outside the smooth cheek contour!
+  const eyeRoll = clamp(
+    Math.atan2(
+      landmarks.eyeR.center[1] - landmarks.eyeL.center[1],
+      Math.max(1e-3, landmarks.eyeR.center[0] - landmarks.eyeL.center[0]),
+    ),
+    -0.65,
+    0.65,
+  );
+  const cosR = Math.cos(eyeRoll);
+  const sinR = Math.sin(eyeRoll);
+  // Rotate world `(x, y)` into face-relative `(u, v)` anchored at `(faceCx, eyeY)`.
+  const toFaceU = (x: number, y: number) => (x - faceCx) * cosR + (y - eyeY) * sinR;
+  const toFaceV = (x: number, y: number) => -(x - faceCx) * sinR + (y - eyeY) * cosR;
+  const fromFaceX = (u: number, v: number) => faceCx + u * cosR - v * sinR;
+  const fromFaceY = (u: number, v: number) => eyeY + u * sinR + v * cosR;
+  const mouthV = toFaceV(landmarks.mouth.center[0], landmarks.mouth.center[1]);
+  const chinWorldX = faceCx - (chinY - eyeY) * Math.sin(eyeRoll);
+  const chinVFromLm = toFaceV(chinWorldX, chinY);
+
+  // 2. Separate Ears (`earL`, `earR`) independently behind `head` in roll-normalized face coordinates
+  //    (handles tilted portraits up to ±30°, connected low-alpha ear fringes with zero yaw slit,
+  //    rejects disconnected dark hair fragments, and preserves watercolor translucency at rest!).
   const rowLeft = new Int32Array(height).fill(-1);
   const rowRight = new Int32Array(height).fill(-1);
   for (let y = 0; y < height; y++) {
@@ -2781,105 +3118,130 @@ export function decomposeHeadBaseParts(
       }
     }
   }
-  const earSearchTop = clamp(Math.round(eyeY - eyeRy * 0.95), 2, height - 3);
-  const earSearchBot = clamp(Math.round(mouthY - eyeRy * 0.05), earSearchTop + 8, height - 3);
-  // Sample clean temple widths just above the ears and lower cheek widths just below the ears.
-  const refTopY = clamp(Math.round(eyeY - eyeRy * 1.45), 2, earSearchTop);
-  const refBotY = clamp(Math.round(mouthY + eyeRy * 0.25), earSearchBot, Math.round(chinY - 6));
-  if (rowLeft[refTopY] >= 0 && rowLeft[refBotY] >= 0 && refBotY > refTopY + 20) {
-    // Fit smooth baseline cheek curves across the full head vertical span so tall ear lobes extending
-    // above `earSearchTop` are still cleanly separated from the temple/cheek contour.
-    const earExtTop = clamp(Math.round(eyeY - eyeRy * 2.2), 2, earSearchTop);
-    const earExtBot = clamp(Math.round(chinY - 4), earSearchBot, height - 3);
-    const baseCheekL = new Float32Array(height);
-    const baseCheekR = new Float32Array(height);
-    const slopeTopL = (rowLeft[refBotY] - rowLeft[refTopY]) / Math.max(1, refBotY - refTopY);
-    const slopeTopR = (rowRight[refBotY] - rowRight[refTopY]) / Math.max(1, refBotY - refTopY);
-    for (let y = earExtTop; y <= earExtBot; y++) {
-      const tRaw = (y - refTopY) / Math.max(1, refBotY - refTopY);
+  const vExtent = Math.ceil(Math.hypot(width, height));
+  const vMinOff = -vExtent;
+  const vLen = vExtent * 2 + 1;
+  const faceRowLeftU = new Float32Array(vLen).fill(Infinity);
+  const faceRowRightU = new Float32Array(vLen).fill(-Infinity);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      if (headRgba[(row + x) * 4 + 3] > 80) {
+        const u = toFaceU(x, y);
+        const vi = clamp(Math.round(toFaceV(x, y)) - vMinOff, 0, vLen - 1);
+        if (u < faceRowLeftU[vi]) faceRowLeftU[vi] = u;
+        if (u > faceRowRightU[vi]) faceRowRightU[vi] = u;
+      }
+    }
+  }
+  const earSearchTopV = Math.round(-eyeRy * 0.95);
+  const earSearchBotV = Math.max(earSearchTopV + 8, Math.round(mouthV - eyeRy * 0.05));
+  const refTopV = Math.min(earSearchTopV, Math.round(-eyeRy * 1.45));
+  const refBotV = Math.max(
+    earSearchBotV,
+    Math.min(Math.round(chinVFromLm - 6), Math.round(mouthV + eyeRy * 0.25)),
+  );
+  const refTopVi = clamp(refTopV - vMinOff, 0, vLen - 1);
+  const refBotVi = clamp(refBotV - vMinOff, 0, vLen - 1);
+  const hasFaceRefs =
+    Number.isFinite(faceRowLeftU[refTopVi]) &&
+    Number.isFinite(faceRowLeftU[refBotVi]) &&
+    refBotV > refTopV + 20;
+
+  if (hasFaceRefs) {
+    const earExtTopV = Math.min(earSearchTopV, Math.round(-eyeRy * 2.2));
+    const earExtBotV = Math.max(earSearchBotV, Math.round(chinVFromLm - 4));
+    const baseCheekL = new Float32Array(vLen);
+    const baseCheekR = new Float32Array(vLen);
+    const leftTopU = faceRowLeftU[refTopVi];
+    const leftBotU = faceRowLeftU[refBotVi];
+    const rightTopU = faceRowRightU[refTopVi];
+    const rightBotU = faceRowRightU[refBotVi];
+    const slopeTopL = (leftBotU - leftTopU) / Math.max(1, refBotV - refTopV);
+    const slopeTopR = (rightBotU - rightTopU) / Math.max(1, refBotV - refTopV);
+    for (let v = earExtTopV; v <= earExtBotV; v++) {
+      const vi = clamp(v - vMinOff, 0, vLen - 1);
+      const tRaw = (v - refTopV) / Math.max(1, refBotV - refTopV);
       if (tRaw < 0) {
-        baseCheekL[y] = rowLeft[refTopY];
-        baseCheekR[y] = rowRight[refTopY];
+        baseCheekL[vi] = leftTopU;
+        baseCheekR[vi] = rightTopU;
       } else if (tRaw > 1) {
-        baseCheekL[y] = rowLeft[refBotY] + (y - refBotY) * Math.max(0, slopeTopL);
-        baseCheekR[y] = rowRight[refBotY] + (y - refBotY) * Math.min(0, slopeTopR);
+        baseCheekL[vi] = leftBotU + (v - refBotV) * Math.max(0, slopeTopL);
+        baseCheekR[vi] = rightBotU + (v - refBotV) * Math.min(0, slopeTopR);
       } else {
         const curveT = tRaw * tRaw;
-        baseCheekL[y] = rowLeft[refTopY] + (rowLeft[refBotY] - rowLeft[refTopY]) * curveT;
-        baseCheekR[y] = rowRight[refTopY] + (rowRight[refBotY] - rowRight[refTopY]) * curveT;
+        baseCheekL[vi] = leftTopU + (leftBotU - leftTopU) * curveT;
+        baseCheekR[vi] = rightTopU + (rightBotU - rightTopU) * curveT;
       }
     }
 
-    // Scale ear inward cheek overlap proportionally to head radius (combined with cheek-pinned ear
-    // root deformation in `deform.ts`, guarantees zero ear detachment even on 1024px+ canvases!).
     const earOverlap = Math.max(26, Math.round(landmarks.headRadius[0] * 0.28));
 
     const extractOneEar = (side: 'L' | 'R') => {
       const isLeft = side === 'L';
       const baseCheek = isLeft ? baseCheekL : baseCheekR;
-      const rowEdge = isLeft ? rowLeft : rowRight;
+      const rowEdgeU = isLeft ? faceRowLeftU : faceRowRightU;
 
       let maxProtrude = 0;
-      for (let y = earSearchTop; y <= earSearchBot; y++) {
-        if (rowEdge[y] < 0) continue;
-        const p = isLeft ? baseCheek[y] - rowEdge[y] : rowEdge[y] - baseCheek[y];
+      for (let v = earSearchTopV; v <= earSearchBotV; v++) {
+        const vi = clamp(v - vMinOff, 0, vLen - 1);
+        if (!Number.isFinite(rowEdgeU[vi])) continue;
+        const p = isLeft ? baseCheek[vi] - rowEdgeU[vi] : rowEdgeU[vi] - baseCheek[vi];
         if (p > maxProtrude) maxProtrude = p;
       }
       if (maxProtrude < 8) return;
 
-      // Refine the cheek contour with a regularized linear/quadratic fit biased strongly toward the
-      // inner cheek boundary (never pulled outward into dark interior ear detail strokes!).
-      const rawSplit = new Float32Array(height);
-      const rawWeight = new Float32Array(height);
-      for (let y = earExtTop; y <= earExtBot; y++) {
-        rawSplit[y] = baseCheek[y];
-        if (rowEdge[y] < 0) continue;
-        const nom = baseCheek[y];
-        const protrude = isLeft ? nom - rowEdge[y] : rowEdge[y] - nom;
+      const rawSplit = new Float32Array(vLen);
+      const rawWeight = new Float32Array(vLen);
+      for (let v = earExtTopV; v <= earExtBotV; v++) {
+        const vi = clamp(v - vMinOff, 0, vLen - 1);
+        rawSplit[vi] = baseCheek[vi];
+        if (!Number.isFinite(rowEdgeU[vi])) continue;
+        const nom = baseCheek[vi];
+        const protrude = isLeft ? nom - rowEdgeU[vi] : rowEdgeU[vi] - nom;
         if (protrude <= 4) continue;
-        const row = y * width;
-        // Narrow search tightly around `nom` (-3..+3px); penalize outward excursion into the ear!
-        const xMin = isLeft
-          ? Math.max(rowEdge[y] + 4, Math.floor(nom - 3))
-          : Math.max(Math.ceil(faceCx + 20), Math.floor(nom - 3));
-        const xMax = isLeft
-          ? Math.min(Math.floor(faceCx - 20), Math.ceil(nom + 3))
-          : Math.min(rowEdge[y] - 4, Math.ceil(nom + 3));
-        let bestX = nom;
+        const uMin = isLeft
+          ? Math.max(rowEdgeU[vi] + 4, Math.floor(nom - 3))
+          : Math.max(20, Math.floor(nom - 3));
+        const uMax = isLeft
+          ? Math.min(-20, Math.ceil(nom + 3))
+          : Math.min(rowEdgeU[vi] - 4, Math.ceil(nom + 3));
+        let bestU = nom;
         let bestScore = Infinity;
         let bestContrast = 0;
-        for (let x = xMin; x <= xMax; x++) {
-          const idx = (row + x) * 4;
+        for (let u = uMin; u <= uMax; u++) {
+          const ix = Math.round(fromFaceX(u, v));
+          const iy = Math.round(fromFaceY(u, v));
+          if (ix < 0 || ix >= width || iy < 0 || iy >= height) continue;
+          const idx = (iy * width + ix) * 4;
           if (headRgba[idx + 3] < 160) continue;
           const lum =
             (headRgba[idx] * 0.299 + headRgba[idx + 1] * 0.587 + headRgba[idx + 2] * 0.114) / 255;
-          const outwardDist = isLeft ? Math.max(0, nom - x) : Math.max(0, x - nom);
-          const inwardDist = isLeft ? Math.max(0, x - nom) : Math.max(0, nom - x);
+          const outwardDist = isLeft ? Math.max(0, nom - u) : Math.max(0, u - nom);
+          const inwardDist = isLeft ? Math.max(0, u - nom) : Math.max(0, nom - u);
           const contrast = Math.max(0, skinMedLum - lum);
           const cost = lum * 1.4 + outwardDist * 0.18 + inwardDist * 0.05;
           if (cost < bestScore) {
             bestScore = cost;
-            bestX = x;
+            bestU = u;
             bestContrast = contrast;
           }
         }
         if (bestContrast > 0.08) {
-          rawSplit[y] = bestX;
-          rawWeight[y] = 1;
+          rawSplit[vi] = bestU;
+          rawWeight[vi] = 1;
         }
       }
 
-      // Fit a smooth quadratic offset `delta(t) = a + b*t + c*t^2` relative to `baseCheek` across all
-      // measured cheek-contour rows so localized dark ear markings CANNOT scallop a straight cheek!
-      const smoothSplit = new Float32Array(height);
+      const smoothSplit = new Float32Array(vLen);
       {
-        // Weighted median offset + gentle slope fit keeps a straight cheek straight while tracking real curvature.
         const offsets: { t: number; d: number }[] = [];
-        for (let y = earSearchTop; y <= earSearchBot; y++) {
-          if (rawWeight[y] > 0) {
+        for (let v = earSearchTopV; v <= earSearchBotV; v++) {
+          const vi = clamp(v - vMinOff, 0, vLen - 1);
+          if (rawWeight[vi] > 0) {
             offsets.push({
-              t: (y - earSearchTop) / Math.max(1, earSearchBot - earSearchTop) - 0.5,
-              d: rawSplit[y] - baseCheek[y],
+              t: (v - earSearchTopV) / Math.max(1, earSearchBotV - earSearchTopV) - 0.5,
+              d: rawSplit[vi] - baseCheek[vi],
             });
           }
         }
@@ -2888,12 +3250,11 @@ export function decomposeHeadBaseParts(
         if (offsets.length >= 4) {
           const sortedD = offsets.map((o) => o.d).sort((a, b) => a - b);
           d0 = sortedD[sortedD.length >> 1];
-          // Only fit slope on inliers within ±2px of median offset.
-          let st = 0;
-          let stt = 0;
-          let std = 0;
-          let sd = 0;
-          let n = 0;
+          let st = 0,
+            stt = 0,
+            std = 0,
+            sd = 0,
+            n = 0;
           for (const o of offsets) {
             if (Math.abs(o.d - d0) <= 2.2) {
               st += o.t;
@@ -2911,32 +3272,35 @@ export function decomposeHeadBaseParts(
             }
           }
         }
-        for (let y = earExtTop; y <= earExtBot; y++) {
-          const t = (y - earSearchTop) / Math.max(1, earSearchBot - earSearchTop) - 0.5;
-          smoothSplit[y] = baseCheek[y] + clamp(d0 + dSlope * t, -3, 3);
+        for (let v = earExtTopV; v <= earExtBotV; v++) {
+          const vi = clamp(v - vMinOff, 0, vLen - 1);
+          const t = (v - earSearchTopV) / Math.max(1, earSearchBotV - earSearchTopV) - 0.5;
+          smoothSplit[vi] = baseCheek[vi] + clamp(d0 + dSlope * t, -3, 3);
         }
       }
 
-      // Identify protruding connected components strictly outside the fitted cheek contour across the
-      // extended vertical band `[earExtTop..earExtBot]`, and validate that the protrusion is actually
-      // skin/ear-colored (rejecting dark hair protrusions!).
+      // Mark protruding pixels outside the roll-normalized cheek contour in image space.
       const protrudeMask = new Uint8Array(total);
-      for (let y = earExtTop; y <= earExtBot; y++) {
-        if (rowEdge[y] < 0) continue;
+      const exteriorAnyAlpha = new Uint8Array(total);
+      for (let y = 0; y < height; y++) {
         const row = y * width;
-        const cX = smoothSplit[y];
-        if (isLeft) {
-          const xEnd = Math.min(width - 1, Math.floor(cX));
-          for (let x = Math.max(0, rowEdge[y]); x < xEnd; x++) {
-            if (headRgba[(row + x) * 4 + 3] > 80) protrudeMask[row + x] = 1;
-          }
-        } else {
-          const xStart = Math.max(0, Math.ceil(cX));
-          for (let x = xStart; x <= Math.min(width - 1, rowEdge[y]); x++) {
-            if (headRgba[(row + x) * 4 + 3] > 80) protrudeMask[row + x] = 1;
+        for (let x = 0; x < width; x++) {
+          const gp = row + x;
+          const a = headRgba[gp * 4 + 3];
+          if (a === 0) continue;
+          const v = toFaceV(x, y);
+          if (v < earExtTopV || v > earExtBotV) continue;
+          const vi = clamp(Math.round(v) - vMinOff, 0, vLen - 1);
+          const u = toFaceU(x, y);
+          const cU = smoothSplit[vi];
+          const isOutside = isLeft ? u < cU : u > cU;
+          if (isOutside) {
+            exteriorAnyAlpha[gp] = 1;
+            if (a > 80) protrudeMask[gp] = 1;
           }
         }
       }
+
       const { labels: earLabels, components: earComps } = findComponents(
         protrudeMask,
         width,
@@ -2944,12 +3308,21 @@ export function decomposeHeadBaseParts(
         45,
       );
       const validEarIds = new Set<number>();
-      let lobeMinY = height;
-      let lobeMaxY = 0;
       for (const comp of earComps) {
-        // Must overlap the anatomical ear band `[earSearchTop..earSearchBot]`.
-        if (comp.y1 < earSearchTop || comp.y0 > earSearchBot) continue;
-        // Validate skin/ear interior color so dark hair protrusions are NOT classified as ears!
+        // Check overlap with anatomical ear band in face-relative V!
+        const cV0 = Math.min(
+          toFaceV(comp.x0, comp.y0),
+          toFaceV(comp.x1, comp.y0),
+          toFaceV(comp.x0, comp.y1),
+          toFaceV(comp.x1, comp.y1),
+        );
+        const cV1 = Math.max(
+          toFaceV(comp.x0, comp.y0),
+          toFaceV(comp.x1, comp.y0),
+          toFaceV(comp.x0, comp.y1),
+          toFaceV(comp.x1, comp.y1),
+        );
+        if (cV1 < earSearchTopV || cV0 > earSearchBotV) continue;
         let interiorCnt = 0;
         let skinLikeCnt = 0;
         for (let y = comp.y0; y <= comp.y1; y++) {
@@ -2962,7 +3335,7 @@ export function decomposeHeadBaseParts(
             const g = headRgba[idx + 1];
             const b = headRgba[idx + 2];
             const lum = (r * 0.299 + g * 0.587 + b * 0.114) / 255;
-            if (lum < 0.26) continue; // skip dark lineart pixels
+            if (lum < 0.26) continue;
             interiorCnt++;
             const dSkin = Math.hypot(r - skinMedR, g - skinMedG, b - skinMedB);
             if (dSkin < 95 || (Math.abs(lum - skinMedLum) < 0.22 && r >= b - 8)) {
@@ -2972,81 +3345,94 @@ export function decomposeHeadBaseParts(
         }
         if (interiorCnt >= 20 && skinLikeCnt / interiorCnt >= 0.38) {
           validEarIds.add(comp.id);
-          if (comp.y0 < lobeMinY) lobeMinY = comp.y0;
-          if (comp.y1 > lobeMaxY) lobeMaxY = comp.y1;
         }
       }
       if (validEarIds.size === 0) return;
+
+      // Authorize ONLY pixels belonging to validated ear components PLUS their connected low-alpha
+      // (1..255) anti-aliased exterior fringe! Disconnected dark hair/accessory fragments beside the
+      // ear are NEVER moved, while 4px feathered ear rims move seamlessly with the lobe (0px slit!).
+      const authorizedExt = new Uint8Array(total);
+      const validRowsV = new Uint8Array(vLen);
+      {
+        const q = new Int32Array(total);
+        let qh = 0;
+        let qt = 0;
+        for (let i = 0; i < total; i++) {
+          if (validEarIds.has(earLabels[i])) {
+            authorizedExt[i] = 1;
+            q[qt++] = i;
+          }
+        }
+        while (qh < qt) {
+          const p = q[qh++];
+          const px = p % width;
+          const py = (p - px) / width;
+          const vi = clamp(Math.round(toFaceV(px, py)) - vMinOff, 0, vLen - 1);
+          validRowsV[vi] = 1;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = py + dy;
+            if (ny < 0 || ny >= height) continue;
+            const nrow = ny * width;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = px + dx;
+              if (nx < 0 || nx >= width) continue;
+              const np = nrow + nx;
+              if (authorizedExt[np] || !exteriorAnyAlpha[np]) continue;
+              // Do not bridge into a different rejected opaque component!
+              if (earLabels[np] !== 0 && !validEarIds.has(earLabels[np])) continue;
+              authorizedExt[np] = 1;
+              q[qt++] = np;
+            }
+          }
+        }
+      }
 
       const earRgba = new Uint8ClampedArray(total * 4);
       const headAlphaBackup = new Uint8Array(total);
       for (let i = 0; i < total; i++) headAlphaBackup[i] = headRgba[i * 4 + 3];
 
       let earPx = 0;
-      const yTop = Math.max(earExtTop, lobeMinY - 1);
-      const yBot = Math.min(earExtBot, lobeMaxY + 1);
-      for (let y = yTop; y <= yBot; y++) {
-        if (rowEdge[y] < 0) continue;
+      for (let y = 0; y < height; y++) {
         const row = y * width;
-        const cX = smoothSplit[y];
-        // Check if this row actually belongs to an accepted ear component outside the cheek.
-        let hasValidOnRow = false;
-        if (isLeft) {
-          for (let x = Math.max(0, rowEdge[y]); x <= Math.min(width - 1, Math.ceil(cX)); x++) {
-            if (validEarIds.has(earLabels[row + x])) {
-              hasValidOnRow = true;
-              break;
-            }
-          }
-        } else {
-          for (let x = Math.max(0, Math.floor(cX)); x <= Math.min(width - 1, rowEdge[y]); x++) {
-            if (validEarIds.has(earLabels[row + x])) {
-              hasValidOnRow = true;
-              break;
-            }
-          }
-        }
-        if (!hasValidOnRow) continue;
-
-        if (isLeft) {
-          const xEnd = Math.min(width - 1, Math.ceil(cX + earOverlap));
-          for (let x = Math.max(0, rowEdge[y] - 1); x <= xEnd; x++) {
-            const idx = (row + x) * 4;
-            const a = headRgba[idx + 3];
-            if (a === 0) continue;
-            // Keep ear at FULL 1.0 opacity across the protruding ear & cheek transition (fading ONLY
-            // at the far-inward hidden root behind opaque cheek skin) so source-over compositing at rest
-            // ALWAYS preserves 1.000 opacity with ZERO background leak!
-            const wEar = 1 - smoothstep01(cX + earOverlap - 4, cX + earOverlap, x);
+        for (let x = 0; x < width; x++) {
+          const gp = row + x;
+          const idx = gp * 4;
+          const a = headRgba[idx + 3];
+          if (a === 0) continue;
+          const v = toFaceV(x, y);
+          if (v < earExtTopV || v > earExtBotV) continue;
+          const vi = clamp(Math.round(v) - vMinOff, 0, vLen - 1);
+          const cU = smoothSplit[vi];
+          const u = toFaceU(x, y);
+          const isOutside = isLeft ? u < cU : u > cU;
+          if (isOutside) {
+            if (!authorizedExt[gp]) continue;
+            earRgba[idx] = headRgba[idx];
+            earRgba[idx + 1] = headRgba[idx + 1];
+            earRgba[idx + 2] = headRgba[idx + 2];
+            earRgba[idx + 3] = a;
+            if ((isLeft ? u < cU - 1 : u > cU + 1) && a > 120) earPx++;
+            const keepHead = isLeft
+              ? smoothstep01(cU - 2.0, cU - 0.2, u)
+              : 1 - smoothstep01(cU + 0.2, cU + 2.0, u);
+            headRgba[idx + 3] = Math.round(a * keepHead);
+          } else {
+            // Inward overlap strip behind the cheek ONLY on rows where the validated ear attaches!
+            if (!validRowsV[vi]) continue;
+            const inwardDist = isLeft ? u - cU : cU - u;
+            if (inwardDist > earOverlap) continue;
+            const wEar = 1 - smoothstep01(earOverlap - 4, earOverlap, inwardDist);
             if (wEar > 0.02) {
-              earRgba[idx] = headRgba[idx];
-              earRgba[idx + 1] = headRgba[idx + 1];
-              earRgba[idx + 2] = headRgba[idx + 2];
-              earRgba[idx + 3] = Math.round(a * wEar);
-              if (x < cX - 1 && a > 120) earPx++;
-            }
-            if (x < cX) {
-              const keepHead = smoothstep01(cX - 2.0, cX - 0.2, x);
-              headRgba[idx + 3] = Math.round(a * keepHead);
-            }
-          }
-        } else {
-          const xStart = Math.max(0, Math.floor(cX - earOverlap));
-          for (let x = xStart; x <= Math.min(width - 1, rowEdge[y] + 1); x++) {
-            const idx = (row + x) * 4;
-            const a = headRgba[idx + 3];
-            if (a === 0) continue;
-            const wEar = smoothstep01(cX - earOverlap, cX - earOverlap + 4, x);
-            if (wEar > 0.02) {
-              earRgba[idx] = headRgba[idx];
-              earRgba[idx + 1] = headRgba[idx + 1];
-              earRgba[idx + 2] = headRgba[idx + 2];
-              earRgba[idx + 3] = Math.round(a * wEar);
-              if (x > cX + 1 && a > 120) earPx++;
-            }
-            if (x > cX) {
-              const keepHead = 1 - smoothstep01(cX + 0.2, cX + 2.0, x);
-              headRgba[idx + 3] = Math.round(a * keepHead);
+              // Keep full 1.0 backing behind opaque cheeks (a >= 245); for translucent watercolor
+              // cheeks (a < 245), keep neutral overlap alpha light so rest opacity doesn't darken!
+              const earAlpha = a >= 245 ? Math.round(a * wEar) : 0;
+              if (earAlpha > 0) {
+                earRgba[idx] = headRgba[idx];
+                earRgba[idx + 1] = headRgba[idx + 1];
+                earRgba[idx + 2] = headRgba[idx + 2];
+                earRgba[idx + 3] = earAlpha;
+              }
             }
           }
         }
@@ -3071,22 +3457,7 @@ export function decomposeHeadBaseParts(
   }
 
   // 3. Separate `neck` cleanly below the traced anime jawline contour in face-relative coordinates
-  //    (handles tilted heads up to ±30°, flat lineless faces, thick outlines, chokers & shoulder flecks!).
-  const eyeRoll = clamp(
-    Math.atan2(
-      landmarks.eyeR.center[1] - landmarks.eyeL.center[1],
-      Math.max(1e-3, landmarks.eyeR.center[0] - landmarks.eyeL.center[0]),
-    ),
-    -0.65,
-    0.65,
-  );
-  const cosR = Math.cos(eyeRoll);
-  const sinR = Math.sin(eyeRoll);
-  // Rotate world `(x, y)` into face-relative `(u, v)` anchored at `(faceCx, eyeY)`.
-  const toFaceU = (x: number, y: number) => (x - faceCx) * cosR + (y - eyeY) * sinR;
-  const toFaceV = (x: number, y: number) => -(x - faceCx) * sinR + (y - eyeY) * cosR;
-  const fromFaceX = (u: number, v: number) => faceCx + u * cosR - v * sinR;
-  const fromFaceY = (u: number, v: number) => eyeY + u * sinR + v * cosR;
+  //    (handles tilted heads up to ±30°, flat lineless faces, thick outlines, tapered necks, chokers & shoulder flecks!).
   const sampleFaceLum = (u: number, v: number): { a: number; lum: number } => {
     const ix = Math.round(fromFaceX(u, v));
     const iy = Math.round(fromFaceY(u, v));
@@ -3098,16 +3469,12 @@ export function decomposeHeadBaseParts(
     return { a, lum };
   };
 
-  // Compute chin & mouth positions in face-relative V!
-  const mouthV = toFaceV(landmarks.mouth.center[0], landmarks.mouth.center[1]);
-  const chinWorldX = faceCx - (chinY - eyeY) * Math.sin(eyeRoll);
-  const chinVFromLm = toFaceV(chinWorldX, chinY);
+  // Keep anatomical chin landmark (`chinVFromLm`) separate from narrowest lower-neck row
+  // (`neckVFromGeo`) so a neck tapering toward shoulders never drags the chin split onto a choker!
   const neckVFromGeo = toFaceV(faceCx, headGeo.neckY);
   const geoChinV = Math.max(
     mouthV + 12,
-    Math.abs(chinVFromLm - neckVFromGeo) <= 12
-      ? chinVFromLm
-      : Math.max(chinVFromLm, neckVFromGeo - 4),
+    neckVFromGeo <= chinVFromLm + 10 ? Math.max(chinVFromLm, neckVFromGeo - 4) : chinVFromLm,
   );
 
   let belowChinPx = 0;
@@ -3164,7 +3531,6 @@ export function decomposeHeadBaseParts(
       const sideUpL = sampleFaceLum(-sideU, v - 6);
       const sideUpR = sampleFaceLum(sideU, v - 6);
       const isFlatCollarBand =
-        v > geoChinV + 5 &&
         sideL.a >= 200 &&
         sideR.a >= 200 &&
         upLum - sideL.lum > 0.25 &&
@@ -3255,7 +3621,8 @@ export function decomposeHeadBaseParts(
       if (useDarkLineart) {
         const refUp = sampleFaceLum(u, topV - 6);
         const refLum = refUp.a >= 180 ? refUp.lum : skinMedLum;
-        for (let dv = 1; dv <= 10; dv++) {
+        const maxStrokePx = Math.max(12, Math.round(landmarks.headRadius[1] * 0.34));
+        for (let dv = 1; dv <= maxStrokePx; dv++) {
           const s = sampleFaceLum(u, topV + dv);
           if (s.a >= 160 && refLum - s.lum > 0.14) {
             botV = topV + dv;
@@ -3378,8 +3745,41 @@ export function decomposeHeadBaseParts(
         }
       }
       if (moveIds.size > 0) {
+        const moveMask = new Uint8Array(total);
+        const mq = new Int32Array(total);
+        let mqh = 0;
+        let mqt = 0;
         for (let i = 0; i < total; i++) {
-          if (!moveIds.has(headComps.labels[i])) continue;
+          if (moveIds.has(headComps.labels[i])) {
+            moveMask[i] = 1;
+            mq[mqt++] = i;
+          }
+        }
+        // Also pull connected low-alpha (1..30) fringe pixels attached to moved shoulder flecks
+        // so moving the head never leaves a faint floating halo!
+        while (mqh < mqt) {
+          const p = mq[mqh++];
+          const px = p % width;
+          const py = (p - px) / width;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = py + dy;
+            if (ny < 0 || ny >= height) continue;
+            const nrow = ny * width;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = px + dx;
+              if (nx < 0 || nx >= width) continue;
+              const np = nrow + nx;
+              if (moveMask[np] || headComps.labels[np] === mainComp.id) continue;
+              const na = headRgba[np * 4 + 3];
+              if (na > 0 && na <= 30) {
+                moveMask[np] = 1;
+                mq[mqt++] = np;
+              }
+            }
+          }
+        }
+        for (let i = 0; i < total; i++) {
+          if (!moveMask[i]) continue;
           const idx = i * 4;
           if (headRgba[idx + 3] === 0) continue;
           neckRgba[idx] = headRgba[idx];
@@ -3484,15 +3884,67 @@ export function deduplicateHairLayers(
     }
   }
 
+  // Helper: check whether a front-hair candidate continues downward past `outerMaxY` (a legitimate
+  // cheek-framing forelock/side strand, NOT a detached ribbon/bow!) by scanning matching-colored
+  // pixels immediately below `outerMaxY` within the component's horizontal span.
+  const continuesBelowOuterBand = (
+    x0: number,
+    x1: number,
+    y1: number,
+    meanRgb: [number, number, number],
+  ) => {
+    if (y1 < outerMaxY - 2) return false;
+    let continuedRows = 0;
+    const scanBot = Math.min(height - 1, outerMaxY + 12);
+    for (let y = outerMaxY + 1; y <= scanBot; y++) {
+      const row = y * width;
+      let hit = false;
+      for (let x = Math.max(0, x0 - 2); x <= Math.min(width - 1, x1 + 2); x++) {
+        const idx = (row + x) * 4;
+        if (frontOut[idx + 3] < 40) continue;
+        const diff =
+          Math.abs(frontOut[idx] - meanRgb[0]) +
+          Math.abs(frontOut[idx + 1] - meanRgb[1]) +
+          Math.abs(frontOut[idx + 2] - meanRgb[2]);
+        if (diff < 95) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) continuedRows++;
+      else break;
+    }
+    return continuedRows >= 6;
+  };
+
   let hasStripSeeds = false;
   if (dupCount >= 40) {
     const { labels, components } = findComponents(dupMask, width, height, 40);
     const removeIds = new Set<number>();
     for (const c of components) {
-      // Only strip duplicate components that clearly protrude past the head crown (e.g. twin-tail ribbons/bows)
-      // while leaving inner cheek-framing hair locks completely intact!
       const maxOuterDist = Math.max(Math.abs(c.x0 - cx), Math.abs(c.x1 - cx));
-      if (maxOuterDist > headRx * 1.02) removeIds.add(c.id);
+      if (maxOuterDist <= headRx * 1.02) continue;
+      // Measure mean RGB of this candidate component and verify it isn't the upper slice of a
+      // continuous vertical forelock continuing below `outerMaxY`!
+      let sr = 0,
+        sg = 0,
+        sb = 0,
+        sn = 0;
+      for (let y = c.y0; y <= c.y1; y++) {
+        const row = y * width;
+        for (let x = c.x0; x <= c.x1; x++) {
+          const gp = row + x;
+          if (labels[gp] !== c.id) continue;
+          const idx = gp * 4;
+          sr += frontOut[idx];
+          sg += frontOut[idx + 1];
+          sb += frontOut[idx + 2];
+          sn++;
+        }
+      }
+      const meanRgb: [number, number, number] = sn > 0 ? [sr / sn, sg / sn, sb / sn] : [0, 0, 0];
+      if (continuesBelowOuterBand(c.x0, c.x1, c.y1, meanRgb)) continue;
+      removeIds.add(c.id);
     }
     if (removeIds.size > 0) {
       for (let y = 0; y <= outerMaxY; y++) {
@@ -3548,6 +4000,7 @@ export function deduplicateHairLayers(
         if (fc.count > total * 0.08) continue;
         const fcSide = fc.cx < cx ? -1 : 1;
         const [fr, fg, fb] = compMeanRgb(frontOut, frontOuter.labels, fc);
+        if (continuesBelowOuterBand(fc.x0, fc.x1, fc.y1, [fr, fg, fb])) continue;
         let matched = false;
         for (const bc of backOuter.components) {
           const bcSide = bc.cx < cx ? -1 : 1;
@@ -3673,7 +4126,26 @@ export function deduplicateHairLayers(
         floodQ[fqTail++] = np;
       }
     }
-    // Dilate by 3px strictly OUTSIDE the protected head/temple region so zero thin ribbon halo remains!
+    // Dilate by 3px strictly OUTSIDE the protected head/temple region AND constrain rim attenuation
+    // to pixels whose color matches the stripped core (or dark outline ink) so adjacent pink trim or
+    // differently colored front strands are NEVER faded!
+    let coreR = 0,
+      coreG = 0,
+      coreB = 0,
+      coreN = 0;
+    for (let i = 0; i < total; i++) {
+      if (!stripCore[i]) continue;
+      const idx = i * 4;
+      coreR += frontOut[idx];
+      coreG += frontOut[idx + 1];
+      coreB += frontOut[idx + 2];
+      coreN++;
+    }
+    if (coreN > 0) {
+      coreR /= coreN;
+      coreG /= coreN;
+      coreB /= coreN;
+    }
     const stripDil = dilateMask(stripCore, width, height, 3);
     for (let i = 0; i < total; i++) {
       if (!stripDil[i]) continue;
@@ -3682,14 +4154,20 @@ export function deduplicateHairLayers(
       if (stripCore[i]) {
         frontOut[idx + 3] = 0;
       } else if (backOut[idx + 3] > 30 || backOuterHalo[i]) {
-        frontOut[idx + 3] = Math.round(frontOut[idx + 3] * 0.15);
+        const r = frontOut[idx];
+        const g = frontOut[idx + 1];
+        const b = frontOut[idx + 2];
+        const diff = Math.abs(r - coreR) + Math.abs(g - coreG) + Math.abs(b - coreB);
+        const lum = r * 0.299 + g * 0.587 + b * 0.114;
+        if (diff <= 110 || lum < 68) {
+          frontOut[idx + 3] = Math.round(frontOut[idx + 3] * 0.15);
+        }
       }
     }
   }
 
-  // 2. Tuck the top-most 6px outer crown edge of `back_hair` slightly downward ONLY when `front_hair`
-  //    shares the same top crown silhouette (within ±8px) and solidly covers it — preserving tall
-  //    genuine rear crown tufts / ahoge that rise above `front_hair`!
+  // 2. Tuck the top-most 6px outer crown edge of `back_hair` slightly downward ONLY where `front_hair`
+  //    actually covers that pixel solidly — preserving tall rear tufts and any uncovered rear hair!
   const tuckPx = 7;
   const xStart = Math.max(0, Math.floor(cx - headRx * 0.84));
   const xEnd = Math.min(width - 1, Math.ceil(cx + headRx * 0.84));
@@ -3703,18 +4181,12 @@ export function deduplicateHairLayers(
       if (frontTop >= 0 && backTop >= 0) break;
     }
     if (frontTop >= 0 && backTop >= 0 && backTop >= frontTop - 8 && backTop <= frontTop + 6) {
-      // Fade out only the top-most overlapping rim of back_hair behind the solid bangs crown!
+      // Fade out only pixels actually covered by opaque front hair along the shared crown rim!
       const fadeEnd = Math.min(height - 1, frontTop + tuckPx);
       for (let y = Math.max(0, backTop - 1); y <= fadeEnd; y++) {
         const idx = (y * width + x) * 4;
         if (backOut[idx + 3] === 0) continue;
-        // Require actual front-hair coverage within ±2px vertically so uncovered rear tufts stay intact.
-        let frontCovers = false;
-        for (let dy = -2; dy <= 2 && !frontCovers; dy++) {
-          const fy = clamp(y + dy, 0, height - 1);
-          if (frontOut[(fy * width + x) * 4 + 3] > 140) frontCovers = true;
-        }
-        if (!frontCovers && y < frontTop) continue;
+        if (frontOut[idx + 3] < 180) continue;
         const keep = smoothstep01(frontTop + 2, fadeEnd, y);
         backOut[idx + 3] = Math.round(backOut[idx + 3] * keep);
       }
@@ -3760,6 +4232,8 @@ export function sealBackHairHeadCavity(
   }
 
   let hasExplicitSupport = false;
+  let hasExplicitHead = false;
+  const headBinMask = new Uint8Array(total);
   const restOccluder = new Uint8Array(total);
   if (headMaskRgba && headMaskRgba.length === total * 4) {
     let headCount = 0;
@@ -3770,11 +4244,16 @@ export function sealBackHairHeadCavity(
     // into a solid rectangle covering the whole sky!
     if (headCount > 0 && headCount < total * 0.78) {
       hasExplicitSupport = true;
+      hasExplicitHead = true;
       for (let i = 0; i < total; i++) {
-        if (headMaskRgba[i * 4 + 3] > 140) restOccluder[i] = 1;
+        if (headMaskRgba[i * 4 + 3] > 140) {
+          restOccluder[i] = 1;
+          headBinMask[i] = 1;
+        }
       }
     }
   }
+  const headOnlySupport = hasExplicitHead ? erodeMask(headBinMask, width, height, 3) : null;
   if (frontHairRgba && frontHairRgba.length === total * 4) {
     let frontCount = 0;
     for (let i = 0; i < total; i++) {
@@ -3921,7 +4400,8 @@ export function sealBackHairHeadCavity(
     }
   }
   const interiorComps = findComponents(interiorCand, width, height, 12);
-  const acceptedInteriorIds = new Set<number>();
+  const fullSkullInteriorIds = new Set<number>();
+  const peripheralClippedIds = new Set<number>();
   for (const comp of interiorComps.components) {
     let overlap = 0;
     for (let y = comp.y0; y <= comp.y1; y++) {
@@ -3936,8 +4416,17 @@ export function sealBackHairHeadCavity(
         }
       }
     }
-    if (overlap / Math.max(1, comp.count) >= 0.45) {
-      acceptedInteriorIds.add(comp.id);
+    const frac = overlap / Math.max(1, comp.count);
+    const isCentralSkull =
+      Math.abs(comp.cx - cx) <= headRx * 0.55 &&
+      comp.cy >= cy - headRy * 0.8 &&
+      comp.cy <= landmarks.chinY;
+    if (frac >= 0.85 || (frac >= 0.45 && isCentralSkull)) {
+      fullSkullInteriorIds.add(comp.id);
+    } else if (frac >= 0.45) {
+      // Peripheral curl pocket overlapping the edge of the head: clip strictly to `restOccluder`
+      // so exterior transparent curl loops stay 100% transparent!
+      peripheralClippedIds.add(comp.id);
     }
   }
 
@@ -3964,23 +4453,31 @@ export function sealBackHairHeadCavity(
         outerRightHair = x;
       }
     }
+    const hasTwoSidedHair = outerLeftHair >= 0 && outerRightHair > outerLeftHair + 3;
     for (let x = xLimL; x <= xLimR; x++) {
       const gp = row + x;
       if (!safeSil[gp]) continue;
-      if (acceptedInteriorIds.has(interiorComps.labels[gp])) {
+      const cid = interiorComps.labels[gp];
+      if (fullSkullInteriorIds.has(cid)) {
         sealMask[gp] = 1;
         allowFill[gp] = 1;
       } else if (
-        y >= colTopY[x] &&
-        support[gp] &&
-        backRgba[gp * 4 + 3] < 220 &&
-        y <= openArchMaxY &&
-        hasHairAbove[gp] &&
-        outerLeftHair >= 0 &&
-        outerRightHair > outerLeftHair + 3 &&
-        x > outerLeftHair &&
-        x < outerRightHair
+        peripheralClippedIds.has(cid) &&
+        (hasExplicitSupport ? restOccluder[gp] : support[gp])
       ) {
+        sealMask[gp] = 1;
+        allowFill[gp] = 1;
+      } else if (
+        hasTwoSidedHair &&
+        x > outerLeftHair &&
+        x < outerRightHair &&
+        y >= colTopY[x] &&
+        y <= openArchMaxY &&
+        backRgba[gp * 4 + 3] < 220 &&
+        ((support[gp] && hasHairAbove[gp]) || (headOnlySupport != null && headOnlySupport[gp]))
+      ) {
+        // Also seal two-sided open-top hairstyles strictly inside the eroded head silhouette so
+        // ±30° yaw never opens a transparent temple slit while exterior sky corners stay transparent!
         sealMask[gp] = 1;
         allowFill[gp] = 1;
       }
@@ -3994,41 +4491,50 @@ export function sealBackHairHeadCavity(
     }
   }
 
-  // Step 3: Estimate dominant interior hair color via 3D RGB clustering across ALL luminances
-  // (supports jet-black hair, pure white/silver hair, and rejects small bright clips/ribbons by area!).
+  // Step 3: Estimate dominant interior hair color via 3D RGB clustering — prioritizing hair pixels
+  // immediately bordering the cavity (`sealAdjRing`) so large green ribbons far from the cavity
+  // cannot hijack a thin brown hair ring's fill color!
+  const sealAdjRing = dilateMask(sealMask, width, height, 8);
   type HairColorCluster = { count: number; sumR: number; sumG: number; sumB: number };
-  const colorClusters: HairColorCluster[] = [];
-  const clusterRadius = 34;
-  for (let y = yMin; y <= yMax; y += 2) {
-    const row = y * width;
-    for (let x = xLimL; x <= xLimR; x += 2) {
-      const idx = (row + x) * 4;
-      if (backRgba[idx + 3] <= 235) continue;
-      const r = backRgba[idx];
-      const g = backRgba[idx + 1];
-      const b = backRgba[idx + 2];
-      let best: HairColorCluster | null = null;
-      let bestDist = clusterRadius;
-      for (let i = 0; i < colorClusters.length; i++) {
-        const c = colorClusters[i];
-        const d = Math.hypot(r - c.sumR / c.count, g - c.sumG / c.count, b - c.sumB / c.count);
-        if (d <= bestDist) {
-          bestDist = d;
-          best = c;
+  const sampleHairPalette = (onlyAdjacent: boolean): HairColorCluster | undefined => {
+    const colorClusters: HairColorCluster[] = [];
+    const clusterRadius = 34;
+    const step = onlyAdjacent ? 1 : 2;
+    for (let y = yMin; y <= yMax; y += step) {
+      const row = y * width;
+      for (let x = xLimL; x <= xLimR; x += step) {
+        const gp = row + x;
+        if (onlyAdjacent && (!sealAdjRing[gp] || sealMask[gp])) continue;
+        const idx = gp * 4;
+        if (backRgba[idx + 3] <= 235) continue;
+        const r = backRgba[idx];
+        const g = backRgba[idx + 1];
+        const b = backRgba[idx + 2];
+        let best: HairColorCluster | null = null;
+        let bestDist = clusterRadius;
+        for (let i = 0; i < colorClusters.length; i++) {
+          const c = colorClusters[i];
+          const d = Math.hypot(r - c.sumR / c.count, g - c.sumG / c.count, b - c.sumB / c.count);
+          if (d <= bestDist) {
+            bestDist = d;
+            best = c;
+          }
+        }
+        if (best) {
+          best.count++;
+          best.sumR += r;
+          best.sumG += g;
+          best.sumB += b;
+        } else if (colorClusters.length < 24) {
+          colorClusters.push({ count: 1, sumR: r, sumG: g, sumB: b });
         }
       }
-      if (best) {
-        best.count++;
-        best.sumR += r;
-        best.sumG += g;
-        best.sumB += b;
-      } else if (colorClusters.length < 24) {
-        colorClusters.push({ count: 1, sumR: r, sumG: g, sumB: b });
-      }
     }
-  }
-  colorClusters.sort((a, b) => b.count - a.count);
-  const domCluster = colorClusters[0];
+    colorClusters.sort((a, b) => b.count - a.count);
+    return colorClusters[0];
+  };
+  const adjCluster = sampleHairPalette(true);
+  const domCluster = adjCluster && adjCluster.count >= 24 ? adjCluster : sampleHairPalette(false);
   const fallR = domCluster ? Math.round(domCluster.sumR / domCluster.count) : 110;
   const fallG = domCluster ? Math.round(domCluster.sumG / domCluster.count) : 78;
   const fallB = domCluster ? Math.round(domCluster.sumB / domCluster.count) : 64;

@@ -26,8 +26,14 @@ export function hasNativeAlpha(
       }
     }
   }
+  // Distinguish pre-keyed exterior transparency from interior translucency (e.g. semi-transparent
+  // glass/watercolor pixels inside a subject framed by a 100% opaque solid chroma/white backdrop).
+  if (borderTransparent === 0) return false;
   const perimeterThreshold = Math.max(4, Math.floor((width + height) * 0.25));
-  return borderTransparent >= perimeterThreshold || transparent / total > 0.015;
+  return (
+    borderTransparent >= perimeterThreshold ||
+    (borderTransparent >= 4 && transparent / total > 0.015)
+  );
 }
 
 /**
@@ -180,11 +186,32 @@ export function removeSolidBackground(
     bgB = chosen.seedB;
   }
 
-  // Detect pure chroma-key backdrops (e.g. green/blue/magenta screen) so JPEG 4:2:0 chroma bleed
-  // adjacent to the border is also flood-cleared and despilled without hurting neutral backdrops.
+  // Measure actual background noise/spread along the border so clean PNGs don't over-flood into
+  // near-white clothing or dark-green garments, while noisy JPEGs still key cleanly.
   const bgMax = Math.max(bgR, bgG, bgB);
   const bgMin = Math.min(bgR, bgG, bgB);
   const bgSat = bgMax - bgMin;
+  let bgNoiseMax = 0;
+  let bgBorderCount = 0;
+  const accumBorderNoise = (idx: number) => {
+    const d = colorDist(out, idx);
+    if (d <= tolerance) {
+      bgBorderCount++;
+      if (d > bgNoiseMax) bgNoiseMax = d;
+    }
+  };
+  for (let x = 0; x < width; x += borderStepX) {
+    accumBorderNoise(x * 4);
+    accumBorderNoise(((height - 1) * width + x) * 4);
+  }
+  for (let y = 0; y < height; y += borderStepY) {
+    accumBorderNoise(y * width * 4);
+    accumBorderNoise((y * width + (width - 1)) * 4);
+  }
+  const cleanNeutralBg = bgSat <= 5 && bgNoiseMax <= 4 && bgBorderCount > 0;
+
+  // Detect pure chroma-key backdrops (e.g. green/blue/magenta screen) so JPEG 4:2:0 chroma bleed
+  // adjacent to the border is flood-cleared and despilled WITHOUT eating differently colored garments.
   const chromaMode: 'none' | 'green' | 'blue' | 'magenta' =
     bgG - Math.max(bgR, bgB) >= 70
       ? 'green'
@@ -200,11 +227,24 @@ export function removeSolidBackground(
     return 0;
   };
   const isBgColor = (buf: Uint8ClampedArray, idx: number, tol: number): boolean => {
-    if (colorDist(buf, idx) <= tol) return true;
-    if (chromaMode === 'none') return false;
+    const d = colorDist(buf, idx);
     const r = buf[idx];
     const g = buf[idx + 1];
     const b = buf[idx + 2];
+    if (d <= tol) {
+      // On a clean pure-white/neutral backdrop, protect subtly tinted unoutlined cream/pastel garments
+      // from being flooded away while preserving neutral JPEG gray noise.
+      if (cleanNeutralBg && d > 12) {
+        const pxSat = Math.max(r, g, b) - Math.min(r, g, b);
+        if (pxSat >= 10) return false;
+      }
+      return true;
+    }
+    if (chromaMode === 'none') return false;
+    // Bound chroma-key flood eligibility by measured distance to the actual backdrop color so a
+    // dark-green garment (e.g. RGB(20,140,40), dist ~123 from RGB(0,255,0)) is NEVER keyed away!
+    const maxChromaDist = Math.max(tol * 1.6, bgNoiseMax + 44);
+    if (d > maxChromaDist) return false;
     const spill = chromaSpillScore(r, g, b);
     if (spill < 56) return false;
     if (chromaMode === 'green') return g >= 110 && Math.abs(r - b) <= 90;
@@ -259,17 +299,17 @@ export function removeSolidBackground(
   }
 
   // Optional interior background-cavity pass for hair/wing/tail layers (e.g. face cutout & curl gaps
-  // inside back hair). On neutral/white backdrops require a strict near-exact background match so
-  // enclosed white/silver hair locks (e.g. RGB(248,248,248)) are preserved instead of erased.
+  // inside back hair). Require a strict background color match on BOTH neutral and chroma backdrops
+  // so enclosed silver hair (RGB 253,253,253) or dark-green garments (RGB 20,140,40) are preserved!
   if (removeInteriorHoles) {
     const isChromaBg = bgSat >= 55;
-    const holeTol = isChromaBg ? Math.min(tolerance, 28) : 6;
-    const meanLimit = isChromaBg ? Math.min(tolerance * 0.72, 20) : 4.5;
+    const holeTol = isChromaBg ? Math.min(tolerance, Math.max(18, bgNoiseMax + 16)) : 3;
+    const meanLimit = isChromaBg ? Math.min(tolerance * 0.6, Math.max(14, bgNoiseMax + 10)) : 2.5;
     const compQueue = new Int32Array(width * height);
     for (let start = 0; start < visited.length; start++) {
       if (visited[start]) continue;
       const d0 = colorDist(out, start * 4);
-      if (d0 > holeTol && !(isChromaBg && isBgColor(out, start * 4, holeTol))) continue;
+      if (d0 > holeTol) continue;
       let cHead = 0;
       let cTail = 0;
       let distSum = 0;
@@ -289,16 +329,13 @@ export function removeSolidBackground(
         for (let k = 0; k < 4; k++) {
           const next = neighbors[k];
           if (next < 0 || visited[next]) continue;
-          if (
-            colorDist(out, next * 4) <= holeTol ||
-            (isChromaBg && isBgColor(out, next * 4, holeTol))
-          ) {
+          if (colorDist(out, next * 4) <= holeTol) {
             visited[next] = 1;
             compQueue[cTail++] = next;
           }
         }
       }
-      if (cTail >= 24 && (distSum / cTail <= meanLimit || isChromaBg)) {
+      if (cTail >= 24 && distSum / cTail <= meanLimit) {
         for (let i = 0; i < cTail; i++) {
           isBg[compQueue[i]] = 1;
         }
@@ -346,11 +383,73 @@ export function removeSolidBackground(
       const d = colorDist(orig, idx);
       const spill = chromaSpillScore(r0, g0, b0);
       const hasChromaSpill = chromaMode !== 'none' && spill > 20;
-      if (d < softLimit || hasChromaSpill) {
+
+      // Also detect linear anti-aliasing blends C = alpha * FG + (1 - alpha) * BG along high-contrast
+      // edges (such as a dark outline anti-aliased onto white, where RGB(128,128,128) is 220 away from white!).
+      let aaAlpha: number | null = null;
+      let aaFgR = r0;
+      let aaFgG = g0;
+      let aaFgB = b0;
+      if (pass === 0 && d >= softLimit && !hasChromaSpill) {
+        const px = pos % width;
+        const py = (pos - px) / width;
+        let fgR = 0;
+        let fgG = 0;
+        let fgB = 0;
+        let fgCount = 0;
+        for (let oy = -2; oy <= 2; oy++) {
+          const ny = py + oy;
+          if (ny < 0 || ny >= height) continue;
+          const nrow = ny * width;
+          for (let ox = -2; ox <= 2; ox++) {
+            const nx = px + ox;
+            if (nx < 0 || nx >= width) continue;
+            const npos = nrow + nx;
+            if (isBg[npos] || ring[npos]) continue;
+            const nidx = npos * 4;
+            if (orig[nidx + 3] < 220) continue;
+            fgR += orig[nidx];
+            fgG += orig[nidx + 1];
+            fgB += orig[nidx + 2];
+            fgCount++;
+          }
+        }
+        if (fgCount >= 2) {
+          fgR /= fgCount;
+          fgG /= fgCount;
+          fgB /= fgCount;
+          const vx = fgR - bgR;
+          const vy = fgG - bgG;
+          const vz = fgB - bgB;
+          const len2 = vx * vx + vy * vy + vz * vz;
+          if (len2 >= 90 * 90) {
+            const wx = r0 - bgR;
+            const wy = g0 - bgG;
+            const wz = b0 - bgB;
+            const t = (wx * vx + wy * vy + wz * vz) / len2;
+            if (t >= 0.08 && t <= 0.88) {
+              const pr = wx - t * vx;
+              const pg = wy - t * vy;
+              const pb = wz - t * vz;
+              const perpDist = Math.hypot(pr, pg, pb);
+              if (perpDist <= 22) {
+                aaAlpha = t;
+                aaFgR = clamp(fgR, 0, 255);
+                aaFgG = clamp(fgG, 0, 255);
+                aaFgB = clamp(fgB, 0, 255);
+              }
+            }
+          }
+        }
+      }
+
+      if (d < softLimit || hasChromaSpill || aaAlpha !== null) {
         let alpha =
-          d < softLimit
-            ? clamp((d - tolerance * 0.45) / Math.max(1, softLimit - tolerance * 0.45), 0, 1)
-            : 1;
+          aaAlpha !== null
+            ? aaAlpha
+            : d < softLimit
+              ? clamp((d - tolerance * 0.45) / Math.max(1, softLimit - tolerance * 0.45), 0, 1)
+              : 1;
         if (hasChromaSpill) {
           const spillAlpha = clamp(1 - (spill - 18) / 54, 0, 1);
           alpha = Math.min(alpha, spillAlpha);
@@ -363,9 +462,9 @@ export function removeSolidBackground(
         out[idx + 3] = Math.round(orig[idx + 3] * alpha);
         if (alpha > 0.08 && alpha < 0.99) {
           // Recover true foreground color F from blended pixel C = alpha * F + (1 - alpha) * BG.
-          let fr = clamp((r0 - (1 - alpha) * bgR) / alpha, 0, 255);
-          let fg = clamp((g0 - (1 - alpha) * bgG) / alpha, 0, 255);
-          let fb = clamp((b0 - (1 - alpha) * bgB) / alpha, 0, 255);
+          let fr = aaAlpha !== null ? aaFgR : clamp((r0 - (1 - alpha) * bgR) / alpha, 0, 255);
+          let fg = aaAlpha !== null ? aaFgG : clamp((g0 - (1 - alpha) * bgG) / alpha, 0, 255);
+          let fb = aaAlpha !== null ? aaFgB : clamp((b0 - (1 - alpha) * bgB) / alpha, 0, 255);
           if (chromaMode === 'green' && fg > Math.max(fr, fb)) {
             fg = Math.max(fr, fb) + (fg - Math.max(fr, fb)) * 0.25;
           } else if (chromaMode === 'blue' && fb > Math.max(fr, fg)) {
@@ -478,8 +577,19 @@ export function estimateLandmarksHeuristic(
         const r = rgba[idx];
         const g = rgba[idx + 1];
         const b = rgba[idx + 2];
-        const isSkin =
+        const isLightSkin =
           a > 160 && r > 185 && g > 140 && b > 120 && r >= g - 6 && r >= b + 4 && r + g + b < 745;
+        const isDeepSkin =
+          a > 160 &&
+          r >= 72 &&
+          r <= 200 &&
+          g >= 42 &&
+          b >= 26 &&
+          r > g + 8 &&
+          g >= b + 4 &&
+          r - b <= 120 &&
+          (r - g) / Math.max(1, r) <= 0.48;
+        const isSkin = isLightSkin || isDeepSkin;
         if (isSkin) {
           if (curStart < 0) curStart = x;
           curEnd = x;
@@ -534,15 +644,35 @@ export function estimateLandmarksHeuristic(
       hy0 = Math.max(by0, faceCluster.y0 - faceH * 0.25);
       hy1 = faceCluster.y1 + faceH * 0.08;
     } else {
-      // Fallback for non-skin/styled silhouettes: estimate head from upper ~32% of character.
-      const cxEst = (bx0 + bx1) / 2;
+      // Fallback for non-skin/styled silhouettes: derive horizontal head center strictly from the
+      // upper-body occupied silhouette so an asymmetric lower skirt/cape never shifts the rig into
+      // empty air!
       const isTallFullBody = bh / Math.max(1, bw) > 1.35;
       const headH = bh * (isTallFullBody ? 0.17 : 0.34);
-      const headW = Math.min(bw * 0.55, headH * 0.88);
-      hx0 = cxEst - headW / 2;
-      hx1 = cxEst + headW / 2;
       hy0 = by0 + headH * (isTallFullBody ? 0.35 : 0.1);
       hy1 = hy0 + headH;
+      let upperSumX = 0;
+      let upperCount = 0;
+      let upperMinX = width;
+      let upperMaxX = 0;
+      const uY0 = Math.max(0, Math.floor(by0));
+      const uY1 = Math.min(height, Math.ceil(hy1));
+      for (let y = uY0; y < uY1; y += 2) {
+        const row = y * width;
+        for (let x = Math.max(0, Math.floor(bx0)); x < Math.min(width, Math.ceil(bx1)); x += 2) {
+          if (rgba[(row + x) * 4 + 3] > 90) {
+            upperSumX += x;
+            upperCount++;
+            if (x < upperMinX) upperMinX = x;
+            if (x > upperMaxX) upperMaxX = x;
+          }
+        }
+      }
+      const cxEst = upperCount >= 16 ? upperSumX / upperCount : (bx0 + bx1) / 2;
+      const upperSpan = upperMaxX > upperMinX ? upperMaxX - upperMinX : bw * 0.55;
+      const headW = Math.min(Math.max(24, upperSpan), Math.min(bw * 0.55, headH * 0.88));
+      hx0 = cxEst - headW / 2;
+      hx1 = cxEst + headW / 2;
     }
   } else {
     // Isolated head+neck(+optional collarbone) layer: find the FIRST local neck narrowing minimum
@@ -780,15 +910,20 @@ export function snapAnimeEyesAndMouth(
   const maxX = Math.max(0, width - 1);
   const canonicalChinMin = Math.min(maxY, eyeY + eyeSpan * 0.62);
   const canonicalChinMax = Math.min(maxY, eyeY + eyeSpan * 1.15);
-  const safeChinY =
-    lm.chinY >= eyeY + 2 && lm.chinY <= maxY && canonicalChinMin > lm.chinY && lm.chinY >= maxY - 4
-      ? lm.chinY
-      : clamp(
-          lm.chinY,
-          Math.min(canonicalChinMin, canonicalChinMax),
-          Math.max(canonicalChinMin, canonicalChinMax),
-        );
-  const chinBound = safeChinY - Math.max(10, eyeRy * 0.5);
+  // Use canonical bounds strictly to constrain the mouth search window; retain a valid supplied
+  // chin (e.g. MediaPipe landmark on a long-faced character) instead of overwriting it!
+  const searchChinY = clamp(
+    lm.chinY,
+    Math.min(canonicalChinMin, canonicalChinMax),
+    Math.max(canonicalChinMin, canonicalChinMax),
+  );
+  const hasValidSuppliedChin =
+    Number.isFinite(lm.chinY) &&
+    lm.chinY > eyeY + Math.max(4, eyeSpan * 0.45) &&
+    lm.chinY <= maxY &&
+    (lm.confidence === 'mediapipe' || lm.chinY <= eyeY + eyeSpan * 2.2);
+  const preservedChinY = hasValidSuppliedChin ? lm.chinY : searchChinY;
+  const chinBound = searchChinY - Math.max(10, eyeRy * 0.5);
   const searchTop = Math.max(0, Math.floor(eyeY + Math.max(eyeRy * 1.45, eyeSpan * 0.42)));
   const searchBot = Math.min(
     Math.max(0, height - 3),
@@ -800,7 +935,7 @@ export function snapAnimeEyesAndMouth(
 
   let bestScore = 0;
   let bestMouthY = clamp(my, 0, maxY);
-  const targetY = eyeY + (safeChinY - eyeY) * 0.56;
+  const targetY = eyeY + (searchChinY - eyeY) * 0.56;
   if (searchTop <= searchBot && sx0 <= sx1) {
     for (let y = searchTop; y <= searchBot; y++) {
       let rowContrast = 0;
@@ -857,7 +992,7 @@ export function snapAnimeEyesAndMouth(
     ...lm,
     eyeL: clampedEyeL,
     eyeR: clampedEyeR,
-    chinY: Number(clamp(safeChinY, 0, maxY).toFixed(1)),
+    chinY: Number(clamp(preservedChinY, 0, maxY).toFixed(1)),
     mouth: {
       ...lm.mouth,
       center: [Number(clamp(mx, 0, maxX).toFixed(1)), Number(nextMouthY.toFixed(1))],

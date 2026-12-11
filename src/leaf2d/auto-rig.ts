@@ -744,6 +744,49 @@ export async function buildLeaf2DPackage(options: {
           landmarkTargetCanvas.height,
           isHeadOnly,
         );
+
+    // When the user manually imported separate role-tagged facial feature PNGs (`eyeL`, `eyeR`, `mouth`,
+    // `browL`, `browR`) aligned with the head canvas, derive exact anchors from those feature layers
+    // instead of guessing on a faceless head!
+    const measureFeatureLayer = (roles: Leaf2DLayerRole[]) => {
+      const layer = prepared.find(
+        (item) =>
+          roles.includes(item.role) &&
+          item.width === headItem.width &&
+          item.height === headItem.height,
+      );
+      if (!layer) return null;
+      const [bx, by, bw, bh] = computeOpaqueBounds(layer.rgba, layer.width, layer.height, 40);
+      if (bw < 4 || bh < 4) return null;
+      return {
+        center: [Number((bx + bw * 0.5).toFixed(1)), Number((by + bh * 0.5).toFixed(1))] as Vec2,
+        radius: [
+          Number(Math.max(6, bw * 0.52).toFixed(1)),
+          Number(Math.max(4, bh * 0.52).toFixed(1)),
+        ] as Vec2,
+      };
+    };
+    const featEyeL = measureFeatureLayer(['eyeL', 'eyelidL', 'irisL']);
+    const featEyeR = measureFeatureLayer(['eyeR', 'eyelidR', 'irisR']);
+    const featMouth = measureFeatureLayer(['mouth', 'mouthOpen', 'mouthCavity']);
+    const featBrowL = measureFeatureLayer(['browL']);
+    const featBrowR = measureFeatureLayer(['browR']);
+    if (featEyeL || featEyeR || featMouth || featBrowL || featBrowR) {
+      landmarks = {
+        ...landmarks,
+        eyeL: featEyeL
+          ? { ...landmarks.eyeL, center: featEyeL.center, radius: featEyeL.radius }
+          : landmarks.eyeL,
+        eyeR: featEyeR
+          ? { ...landmarks.eyeR, center: featEyeR.center, radius: featEyeR.radius }
+          : landmarks.eyeR,
+        mouth: featMouth
+          ? { ...landmarks.mouth, center: featMouth.center, radius: featMouth.radius }
+          : landmarks.mouth,
+        browL: featBrowL ?? landmarks.browL,
+        browR: featBrowR ?? landmarks.browR,
+      };
+    }
   }
 
   const rig = buildRigSpecFromLandmarks({
@@ -970,13 +1013,14 @@ export async function decomposeFineAiLayers(options: {
 
       if (facial && facial.layers.length >= 2) {
         usedBlankHead = true;
-        headSilhouetteMask = headBlankMatted;
+        const cleanBlank = facial.alignedHeadBlank ?? headBlankMatted;
+        headSilhouetteMask = cleanBlank;
         exactLandmarks = facial.landmarks;
         if (facial.hasOpenMouthLayer) mouthMode = 'layer';
 
         // Further separate blank head into clean jawline-trimmed `head` (`face_base`),
         // `neck` (extended +26px behind chin on body bone), bilateral `earL`/`earR`, and foreground `nose`!
-        const headParts = decomposeHeadBaseParts(headBlankMatted, W, H, facial.landmarks);
+        const headParts = decomposeHeadBaseParts(cleanBlank, W, H, facial.landmarks);
 
         layers.push({
           id: 'head',
@@ -1060,7 +1104,7 @@ export async function decomposeFineAiLayers(options: {
     );
     if (backRaw) {
       backMatted = hasNativeAlpha(backRaw, W, H)
-        ? backRaw
+        ? clearBakedWhiteSkullCutout(backRaw, W, H, hairLandmarks)
         : removeSolidBackground(backRaw, W, H, tol, true);
     }
   }
@@ -1140,35 +1184,107 @@ export async function decomposeFineAiLayers(options: {
  * and independent twin-tail splitting so regenerating `backHair`, `hairTailL`, or `hairTailR` updates
  * the entire mounted back-hair group atomically without duplicating the whole hair onto a tail slot.
  */
-export async function resplitBackHairForPackage(
-  rawBytes: Uint8Array,
-  mimeType: string,
-  pkg: Leaf2DPackage,
-  tolerance = 36,
-): Promise<{
-  updates: Map<string, Uint8Array>;
-  hadNativeAlpha: boolean;
-}> {
-  const doc = pkg.document;
-  const W = doc.Canvas.Width;
-  const H = doc.Canvas.Height;
-  const backRaw = await decodeToTargetSize(rawBytes, mimeType, W, H);
-  const hadNativeAlpha = hasNativeAlpha(backRaw, W, H);
-  let backMatted = hadNativeAlpha ? backRaw : removeSolidBackground(backRaw, W, H, tolerance, true);
+/**
+ * When a native-alpha back-hair PNG still contains a baked-in opaque white face cutout (`#FFFFFF`)
+ * inside the skull surrounded by non-white hair, clears that white island so `sealBackHairHeadCavity`
+ * can fill it seamlessly with shaded inner hair (while preserving genuine white/silver hair!).
+ */
+function clearBakedWhiteSkullCutout(
+  rgba: Uint8ClampedArray<ArrayBuffer>,
+  width: number,
+  height: number,
+  landmarks: DetectedFacialLandmarks,
+): Uint8ClampedArray<ArrayBuffer> {
+  const total = width * height;
+  if (rgba.length !== total * 4) return rgba;
+  let nonWhiteHairPx = 0;
+  let whiteHairPx = 0;
+  for (let i = 0; i < total; i += 2) {
+    const idx = i * 4;
+    if (rgba[idx + 3] < 200) continue;
+    const r = rgba[idx],
+      g = rgba[idx + 1],
+      b = rgba[idx + 2];
+    if (r >= 248 && g >= 248 && b >= 248) whiteHairPx++;
+    else if (r * 0.299 + g * 0.587 + b * 0.114 < 225) nonWhiteHairPx++;
+  }
+  // If hair itself is white/silver, never touch white pixels!
+  if (nonWhiteHairPx < 120 || nonWhiteHairPx < whiteHairPx * 0.5) return rgba;
 
-  const headLayer = doc.Layers.find((l) => l.Id === doc.Rig.Head.Layer || l.Role === 'head');
-  const bangsLayer = doc.Layers.find((l) => l.Role === 'bangs' || l.Role === 'hair');
-  const headBytes = headLayer ? pkg.files.get(headLayer.File) : undefined;
-  const bangsBytes = bangsLayer ? pkg.files.get(bangsLayer.File) : undefined;
-  const headRgba = headBytes
-    ? await tryDecodeToTargetSize(headBytes, 'image/png', W, H)
-    : undefined;
-  const bangsRgba = bangsBytes
-    ? await tryDecodeToTargetSize(bangsBytes, 'image/png', W, H)
-    : undefined;
+  const cx = landmarks.headCenter[0];
+  const cy = landmarks.headCenter[1];
+  const rx = Math.max(24, landmarks.headRadius[0] * 1.05);
+  const ry = Math.max(24, landmarks.headRadius[1] * 1.05);
+  const x0 = Math.max(0, Math.floor(cx - rx));
+  const x1 = Math.min(width - 1, Math.ceil(cx + rx));
+  const y0 = Math.max(0, Math.floor(cy - ry));
+  const y1 = Math.min(height - 1, Math.ceil(cy + ry));
 
+  const visited = new Uint8Array(total);
+  const q = new Int32Array(total);
+  let out: Uint8ClampedArray<ArrayBuffer> | null = null;
+  for (let y = y0; y <= y1; y++) {
+    const row = y * width;
+    for (let x = x0; x <= x1; x++) {
+      const start = row + x;
+      if (visited[start]) continue;
+      const s4 = start * 4;
+      if (rgba[s4 + 3] < 220 || rgba[s4] < 248 || rgba[s4 + 1] < 248 || rgba[s4 + 2] < 248) {
+        continue;
+      }
+      let qh = 0,
+        qt = 0,
+        touchesExterior = false,
+        touchesDarkHair = 0;
+      visited[start] = 1;
+      q[qt++] = start;
+      while (qh < qt) {
+        const p = q[qh++];
+        const px = p % width;
+        const py = (p - px) / width;
+        if (px === 0 || px === width - 1 || py === 0 || py === height - 1) touchesExterior = true;
+        const nbs = [
+          px > 0 ? p - 1 : -1,
+          px + 1 < width ? p + 1 : -1,
+          py > 0 ? p - width : -1,
+          py + 1 < height ? p + width : -1,
+        ];
+        for (let k = 0; k < 4; k++) {
+          const np = nbs[k];
+          if (np < 0) continue;
+          const n4 = np * 4;
+          if (rgba[n4 + 3] < 40) {
+            touchesExterior = true;
+            continue;
+          }
+          if (visited[np]) continue;
+          if (rgba[n4] >= 246 && rgba[n4 + 1] >= 246 && rgba[n4 + 2] >= 246) {
+            visited[np] = 1;
+            q[qt++] = np;
+          } else if (rgba[n4] * 0.299 + rgba[n4 + 1] * 0.587 + rgba[n4 + 2] * 0.114 < 215) {
+            touchesDarkHair++;
+          }
+        }
+      }
+      if (!touchesExterior && qt >= 48 && touchesDarkHair >= 16) {
+        if (!out) out = new Uint8ClampedArray(rgba);
+        for (let i = 0; i < qt; i++) {
+          out[q[i] * 4 + 3] = 0;
+        }
+      }
+    }
+  }
+  return out ?? rgba;
+}
+
+function buildExtractionLandmarksFromDoc(doc: Leaf2DDocument): DetectedFacialLandmarks {
   const h = doc.Rig.Head;
-  const landmarks: DetectedFacialLandmarks = {
+  // Un-invert the 1.15× deformation sphere inflation and neck-fade offset applied in
+  // `buildRigSpecFromLandmarks` so regenerating identical art yields the exact same hair split!
+  const origRx = h.Sphere.Radius[0] / 1.15;
+  const origRy = h.Sphere.Radius[1] / 1.15;
+  const origChinY = h.NeckFade[0] - origRy * 0.03;
+  return {
     eyeL: { center: h.EyeL.Center, radius: h.EyeL.Radius, rotation: h.EyeL.Rotation ?? 0 },
     eyeR: { center: h.EyeR.Center, radius: h.EyeR.Radius, rotation: h.EyeR.Rotation ?? 0 },
     browL: h.BrowL
@@ -1203,25 +1319,202 @@ export async function resplitBackHairForPackage(
           radius: [h.EyeR.Radius[0] * 0.68, h.EyeR.Radius[1] * 0.55],
         },
     headCenter: h.Sphere.Center,
-    headRadius: h.Sphere.Radius,
+    headRadius: [origRx, origRy],
     neck: doc.Rig.Neck.Point,
-    chinY: h.NeckFade[0],
+    chinY: origChinY,
     confidence: 'heuristic',
   };
+}
+
+/**
+ * Re-runs the full back-hair post-processing pipeline (`removeSolidBackground` -> `sealBackHairHeadCavity`
+ * -> `deduplicateHairLayers` -> `splitBackHairLayers`) in the mounted head texture's coordinate frame
+ * so regenerating or rematting `backHair`, `hairTailL`, or `hairTailR` updates every mounted sibling
+ * atomically, preserves newly generated tails even on bob/single-tail layouts, and removes duplicate bows!
+ */
+export async function resplitBackHairForPackage(
+  rawBytes: Uint8Array,
+  mimeType: string,
+  pkg: Leaf2DPackage,
+  tolerance = 36,
+  removeBackground = true,
+): Promise<{
+  updates: Map<string, Uint8Array>;
+  hadNativeAlpha: boolean;
+}> {
+  const doc = pkg.document;
+  const headLayer = doc.Layers.find((l) => l.Id === doc.Rig.Head.Layer || l.Role === 'head');
+  const bangsLayer = doc.Layers.find((l) => l.Role === 'bangs' || l.Role === 'hair');
+  const headBytes = headLayer ? pkg.files.get(headLayer.File) : undefined;
+  const bangsBytes = bangsLayer ? pkg.files.get(bangsLayer.File) : undefined;
+
+  // Match the head layer's actual texture dimensions (where `doc.Rig.Head` landmarks live!) so scaled
+  // pre-aligned parts stay in their exact expected texture coordinate system!
+  let W = doc.Canvas.Width;
+  let H = doc.Canvas.Height;
+  let headRgba: Uint8ClampedArray<ArrayBuffer> | undefined;
+  if (headBytes) {
+    try {
+      const headDecoded = await bytesToCanvas(headBytes, 'image/png');
+      W = headDecoded.width;
+      H = headDecoded.height;
+      headRgba = new Uint8ClampedArray(
+        headDecoded.ctx.getImageData(0, 0, W, H).data,
+      ) as Uint8ClampedArray<ArrayBuffer>;
+    } catch {
+      headRgba = undefined;
+    }
+  }
+
+  const backRaw = await decodeToTargetSize(rawBytes, mimeType, W, H);
+  const hadNativeAlpha = hasNativeAlpha(backRaw, W, H);
+  const landmarks = buildExtractionLandmarksFromDoc(doc);
+  let backMatted =
+    !removeBackground || hadNativeAlpha
+      ? clearBakedWhiteSkullCutout(backRaw, W, H, landmarks)
+      : removeSolidBackground(backRaw, W, H, tolerance, true);
+
+  const bangsRgba = bangsBytes
+    ? await tryDecodeToTargetSize(bangsBytes, 'image/png', W, H)
+    : undefined;
 
   backMatted = sealBackHairHeadCavity(backMatted, W, H, landmarks, headRgba, bangsRgba);
+  let cleanedBangs: Uint8ClampedArray<ArrayBuffer> | undefined;
   if (bangsRgba) {
-    backMatted = deduplicateHairLayers(bangsRgba, backMatted, W, H, landmarks, headRgba).backRgba;
+    const dedup = deduplicateHairLayers(bangsRgba, backMatted, W, H, landmarks, headRgba);
+    backMatted = dedup.backRgba;
+    // Check whether deduplication stripped any duplicate ribbon/bow from mounted bangs.
+    for (let i = 3; i < bangsRgba.length; i += 4) {
+      if (dedup.frontRgba[i] !== bangsRgba[i]) {
+        cleanedBangs = dedup.frontRgba;
+        break;
+      }
+    }
   }
   const parts = splitBackHairLayers(backMatted, W, H, landmarks);
   const byRole = new Map<Leaf2DLayerRole, Uint8ClampedArray<ArrayBuffer>>();
   for (const p of parts) byRole.set(p.role, p.rgba);
+
+  const mountedRoles = new Set(doc.Layers.map((l) => l.Role));
+  // If regenerating produced a tail partition whose role is NOT currently mounted (e.g. turning a
+  // single-tail or bob layout into twin-tails), merge its pixels back into `backHair` so zero hair vanishes!
+  const centerRgba = byRole.get('backHair');
+  if (centerRgba) {
+    for (const tailRole of ['hairTailL', 'hairTailR'] as const) {
+      if (mountedRoles.has(tailRole)) continue;
+      const orphan = byRole.get(tailRole);
+      if (!orphan) continue;
+      for (let i = 0; i < centerRgba.length; i += 4) {
+        const oa = orphan[i + 3];
+        if (oa === 0) continue;
+        const ca = centerRgba[i + 3];
+        if (oa >= ca) {
+          centerRgba[i] = orphan[i];
+          centerRgba[i + 1] = orphan[i + 1];
+          centerRgba[i + 2] = orphan[i + 2];
+          centerRgba[i + 3] = oa;
+        }
+      }
+      byRole.delete(tailRole);
+    }
+  }
 
   const emptyPng = await rgbaToPngBytes(new Uint8ClampedArray(W * H * 4), W, H);
   const updates = new Map<string, Uint8Array>();
   for (const l of doc.Layers) {
     if (l.Role !== 'backHair' && l.Role !== 'hairTailL' && l.Role !== 'hairTailR') continue;
     const rgba = byRole.get(l.Role);
+    updates.set(l.File, rgba ? await rgbaToPngBytes(rgba, W, H) : emptyPng);
+  }
+  if (cleanedBangs && bangsLayer) {
+    updates.set(bangsLayer.File, await rgbaToPngBytes(cleanedBangs, W, H));
+  }
+  return { updates, hadNativeAlpha };
+}
+
+/**
+ * Re-runs front-hair matting, ribbon deduplication against mounted back hair, and detached side-lock
+ * splitting atomically across mounted `bangs`, `hairSideL`, and `hairSideR` layers!
+ */
+export async function resplitFrontHairForPackage(
+  rawBytes: Uint8Array,
+  mimeType: string,
+  pkg: Leaf2DPackage,
+  tolerance = 36,
+  removeBackground = true,
+): Promise<{
+  updates: Map<string, Uint8Array>;
+  hadNativeAlpha: boolean;
+}> {
+  const doc = pkg.document;
+  const headLayer = doc.Layers.find((l) => l.Id === doc.Rig.Head.Layer || l.Role === 'head');
+  const backLayer = doc.Layers.find((l) => l.Role === 'backHair');
+  const headBytes = headLayer ? pkg.files.get(headLayer.File) : undefined;
+  const backBytes = backLayer ? pkg.files.get(backLayer.File) : undefined;
+
+  let W = doc.Canvas.Width;
+  let H = doc.Canvas.Height;
+  let headRgba: Uint8ClampedArray<ArrayBuffer> | undefined;
+  if (headBytes) {
+    try {
+      const headDecoded = await bytesToCanvas(headBytes, 'image/png');
+      W = headDecoded.width;
+      H = headDecoded.height;
+      headRgba = new Uint8ClampedArray(
+        headDecoded.ctx.getImageData(0, 0, W, H).data,
+      ) as Uint8ClampedArray<ArrayBuffer>;
+    } catch {
+      headRgba = undefined;
+    }
+  }
+
+  const frontRaw = await decodeToTargetSize(rawBytes, mimeType, W, H);
+  const hadNativeAlpha = hasNativeAlpha(frontRaw, W, H);
+  let frontMatted =
+    !removeBackground || hadNativeAlpha
+      ? frontRaw
+      : removeSolidBackground(frontRaw, W, H, tolerance, true);
+
+  const landmarks = buildExtractionLandmarksFromDoc(doc);
+  const backRgba = backBytes
+    ? await tryDecodeToTargetSize(backBytes, 'image/png', W, H)
+    : undefined;
+  if (backRgba) {
+    frontMatted = deduplicateHairLayers(frontMatted, backRgba, W, H, landmarks, headRgba).frontRgba;
+  }
+
+  const parts = splitFrontHairLayers(frontMatted, W, H, landmarks);
+  const byRole = new Map<Leaf2DLayerRole, Uint8ClampedArray<ArrayBuffer>>();
+  for (const p of parts) byRole.set(p.role, p.rgba);
+
+  const mountedRoles = new Set(doc.Layers.map((l) => l.Role));
+  const bangsRgba = byRole.get('bangs');
+  if (bangsRgba) {
+    for (const sideRole of ['hairSideL', 'hairSideR'] as const) {
+      if (mountedRoles.has(sideRole)) continue;
+      const orphan = byRole.get(sideRole);
+      if (!orphan) continue;
+      for (let i = 0; i < bangsRgba.length; i += 4) {
+        const oa = orphan[i + 3];
+        if (oa === 0) continue;
+        if (oa >= bangsRgba[i + 3]) {
+          bangsRgba[i] = orphan[i];
+          bangsRgba[i + 1] = orphan[i + 1];
+          bangsRgba[i + 2] = orphan[i + 2];
+          bangsRgba[i + 3] = oa;
+        }
+      }
+      byRole.delete(sideRole);
+    }
+  }
+
+  const emptyPng = await rgbaToPngBytes(new Uint8ClampedArray(W * H * 4), W, H);
+  const updates = new Map<string, Uint8Array>();
+  for (const l of doc.Layers) {
+    if (l.Role !== 'bangs' && l.Role !== 'hair' && l.Role !== 'hairSideL' && l.Role !== 'hairSideR')
+      continue;
+    const roleKey: Leaf2DLayerRole = l.Role === 'hair' ? 'bangs' : l.Role;
+    const rgba = byRole.get(roleKey);
     updates.set(l.File, rgba ? await rgbaToPngBytes(rgba, W, H) : emptyPng);
   }
   return { updates, hadNativeAlpha };
@@ -1397,10 +1690,22 @@ export async function syncLeaf2DPackage(
     nextFiles.set(iconFile, await canvasToPngBytes(iconCanvas));
   }
 
-  // Prune any orphaned `layers/*` files that were deleted in the Layer Studio.
-  const referencedLayers = new Set(doc.Layers.map((l) => l.File));
+  // Prune any orphaned image/texture files (including non-`layers/` paths from imported packages)
+  // that are no longer referenced by any layer, icon, expression, motion, or reference image.
+  const keepFiles = new Set<string>([pkg.entryFile]);
+  for (const l of doc.Layers) keepFiles.add(l.File);
+  if (doc.Reference?.File) keepFiles.add(doc.Reference.File);
+  if (doc.FileReferences?.Icon) keepFiles.add(doc.FileReferences.Icon);
+  if (doc.FileReferences?.DisplayInfo) keepFiles.add(doc.FileReferences.DisplayInfo);
+  for (const exp of doc.FileReferences?.Expressions ?? []) keepFiles.add(exp.File);
+  for (const group of Object.values(doc.FileReferences?.Motions ?? {})) {
+    for (const m of group) {
+      keepFiles.add(m.File);
+      if (m.Sound) keepFiles.add(m.Sound);
+    }
+  }
   for (const key of Array.from(nextFiles.keys())) {
-    if (key.startsWith('layers/') && !referencedLayers.has(key)) {
+    if (!keepFiles.has(key)) {
       nextFiles.delete(key);
     }
   }
