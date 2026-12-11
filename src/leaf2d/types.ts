@@ -407,6 +407,13 @@ export function parseLeaf2DDocument(raw: unknown): Leaf2DDocument {
     }
   };
 
+  const isRect4 = (val: unknown): val is [number, number, number, number] =>
+    Array.isArray(val) &&
+    val.length === 4 &&
+    val.every(isFiniteNum) &&
+    val[2] > val[0] &&
+    val[3] > val[1];
+
   const layerIds = new Set<string>();
   for (const layer of raw.Layers) {
     if (
@@ -421,6 +428,23 @@ export function parseLeaf2DDocument(raw: unknown): Leaf2DDocument {
       !isVec2(layer.Position)
     ) {
       throw new Error('Invalid layer definition in Leaf2D model');
+    }
+    if (layer.Depth !== undefined && !isFiniteNum(layer.Depth)) {
+      throw new Error(`Invalid Depth on Leaf2D layer ${layer.Id}`);
+    }
+    if (layer.Opacity !== undefined && !isFiniteNum(layer.Opacity)) {
+      throw new Error(`Invalid Opacity on Leaf2D layer ${layer.Id}`);
+    }
+    if (layer.Step !== undefined && (!isFiniteNum(layer.Step) || layer.Step <= 0)) {
+      throw new Error(`Invalid Step on Leaf2D layer ${layer.Id}`);
+    }
+    if (layer.Crop !== undefined && !isRect4(layer.Crop)) {
+      throw new Error(`Invalid Crop rectangle on Leaf2D layer ${layer.Id}`);
+    }
+    if (layer.Erase !== undefined) {
+      if (!Array.isArray(layer.Erase) || !layer.Erase.every(isRect4)) {
+        throw new Error(`Invalid Erase rectangles on Leaf2D layer ${layer.Id}`);
+      }
     }
     if (layer.Sway !== undefined) {
       if (!Array.isArray(layer.Sway)) {
@@ -453,7 +477,15 @@ export function parseLeaf2DDocument(raw: unknown): Leaf2DDocument {
   }
   if (raw.Rig.Head.BrowL !== undefined) validateRegion(raw.Rig.Head.BrowL, 'Rig.Head.BrowL');
   if (raw.Rig.Head.BrowR !== undefined) validateRegion(raw.Rig.Head.BrowR, 'Rig.Head.BrowR');
-  if (isObject(raw.Rig.Hair)) {
+  if (raw.Rig.Head.CheekL !== undefined) validateRegion(raw.Rig.Head.CheekL, 'Rig.Head.CheekL');
+  if (raw.Rig.Head.CheekR !== undefined) validateRegion(raw.Rig.Head.CheekR, 'Rig.Head.CheekR');
+  if (raw.Rig.Hair !== undefined) {
+    if (!isObject(raw.Rig.Hair)) {
+      throw new Error('Invalid Rig.Hair in Leaf2D model');
+    }
+    if (raw.Rig.Hair.Sphere !== undefined) {
+      validateRegion(raw.Rig.Hair.Sphere, 'Rig.Hair.Sphere');
+    }
     for (const key of ['SideL', 'SideR', 'TailL', 'TailR'] as const) {
       if (raw.Rig.Hair[key] !== undefined) validateSway(raw.Rig.Hair[key], `Rig.Hair.${key}`);
     }

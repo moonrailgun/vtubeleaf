@@ -46,6 +46,7 @@ export class Leaf2DPhysicsEngine {
   private prevHeadY = 0;
   private prevHeadZ = 0;
   private prevBodyX = 0;
+  private prevBodyZ = 0;
   private prevEyeOpen = 1;
   private prevGazeX = 0;
   private prevGazeY = 0;
@@ -129,6 +130,7 @@ export class Leaf2DPhysicsEngine {
           const startHeadY = this.prevHeadY;
           const startHeadZ = this.prevHeadZ;
           const startBodyX = this.prevBodyX;
+          const startBodyZ = this.prevBodyZ;
           const startEyeOpen = this.prevEyeOpen;
           const startGazeX = this.prevGazeX;
           const startGazeY = this.prevGazeY;
@@ -147,7 +149,7 @@ export class Leaf2DPhysicsEngine {
             subParams.ParamAngleY = startHeadY + (endHeadY - startHeadY) * t;
             subParams.ParamAngleZ = startHeadZ + (endHeadZ - startHeadZ) * t;
             subParams.ParamBodyAngleX = startBodyX + (endBodyX - startBodyX) * t;
-            subParams.ParamBodyAngleZ = endBodyZ;
+            subParams.ParamBodyAngleZ = startBodyZ + (endBodyZ - startBodyZ) * t;
             const eo = startEyeOpen + (endEyeOpen - startEyeOpen) * t;
             subParams.ParamEyeLOpen = eo;
             subParams.ParamEyeROpen = eo;
@@ -206,15 +208,20 @@ export class Leaf2DPhysicsEngine {
     const gazeX = params.ParamEyeBallX ?? 0;
     const gazeY = params.ParamEyeBallY ?? 0;
 
-    if (!this.initialized || dt <= 1e-6) {
+    if (!this.initialized) {
       this.prevHeadX = headX;
       this.prevHeadY = headY;
       this.prevHeadZ = headZ;
       this.prevBodyX = bodyX;
+      this.prevBodyZ = bodyZ;
       this.prevEyeOpen = eyeOpen;
       this.prevGazeX = gazeX;
       this.prevGazeY = gazeY;
       this.initialized = true;
+      return;
+    }
+    if (dt <= 1e-6) {
+      // Preserve the last timed pose so a zero-duration evaluation never consumes the next impulse.
       return;
     }
 
@@ -232,6 +239,7 @@ export class Leaf2DPhysicsEngine {
     this.prevHeadY = headY;
     this.prevHeadZ = headZ;
     this.prevBodyX = bodyX;
+    this.prevBodyZ = bodyZ;
     this.prevEyeOpen = eyeOpen;
     this.prevGazeX = gazeX;
     this.prevGazeY = gazeY;

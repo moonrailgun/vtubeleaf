@@ -203,7 +203,10 @@ export class Leaf2DModel {
   private readonly mouthOverlay = new PIXI.Graphics();
   private readonly blushL: PIXI.Sprite;
   private readonly blushR: PIXI.Sprite;
-  private readonly blushTexture: PIXI.Texture;
+  private blushTextureL: PIXI.Texture;
+  private blushTextureR: PIXI.Texture;
+  private blushColorL: string;
+  private blushColorR: string;
   private readonly chinShadow: PIXI.Sprite;
   private readonly chinShadowTexture: PIXI.Texture;
 
@@ -211,16 +214,18 @@ export class Leaf2DModel {
   private readonly maskMeshes: PIXI.Mesh<PIXI.MeshMaterial>[] = [];
   private readonly extraPassMeshes: {
     source: RuntimeLayer;
+    clipSource?: RuntimeLayer;
     mesh: PIXI.Mesh<PIXI.MeshMaterial>;
     alphaScale: number;
     kind: 'overBangs' | 'bangsShadow';
   }[] = [];
-  private readonly hasMouthOpenLayer: boolean;
-  private readonly hasEyelidL: boolean;
-  private readonly hasEyelidR: boolean;
-  private readonly hasClosedEyeL: boolean;
-  private readonly hasClosedEyeR: boolean;
-  private readonly hasSeparateNeck: boolean;
+  private readonly clipParentByLayerId = new Map<string, RuntimeLayer>();
+  private hasMouthOpenLayer = false;
+  private hasEyelidL = false;
+  private hasEyelidR = false;
+  private hasClosedEyeL = false;
+  private hasClosedEyeR = false;
+  private hasSeparateNeck = false;
   private readonly layerMap = new Map<string, Leaf2DLayerSpec>();
   private readonly paramMap = new Map<string, Parameter>();
   private readonly physics: Leaf2DPhysicsEngine;
@@ -256,14 +261,6 @@ export class Leaf2DModel {
     this.height = doc.Canvas.Height;
     this.parameters = parameters;
     this.layers = layers;
-    this.hasMouthOpenLayer = layers.some(
-      (l) => l.spec.Role === 'mouthOpen' || l.spec.Role === 'mouthCavity',
-    );
-    this.hasEyelidL = layers.some((l) => l.spec.Role === 'eyelidL');
-    this.hasEyelidR = layers.some((l) => l.spec.Role === 'eyelidR');
-    this.hasClosedEyeL = layers.some((l) => l.spec.Role === 'eyeClosedL');
-    this.hasClosedEyeR = layers.some((l) => l.spec.Role === 'eyeClosedR');
-    this.hasSeparateNeck = layers.some((l) => l.spec.Role === 'neck');
     for (const l of doc.Layers) this.layerMap.set(l.Id, l);
     for (const p of parameters) {
       this.paramMap.set(p.id, p);
@@ -280,9 +277,94 @@ export class Leaf2DModel {
     this.wireframeRoot.position.set(-this.width / 2, -this.height / 2);
     this.wireframeRoot.visible = false;
 
-    const headLayerIndex = layers.findIndex((item) => item.spec.Id === doc.Rig.Head.Layer);
+    this.blushColorL = doc.Rig.Head.CheekL?.Color ?? '#ff7b94';
+    this.blushColorR = doc.Rig.Head.CheekR?.Color ?? this.blushColorL;
+    this.blushTextureL = createBlushTexture(this.blushColorL);
+    this.blushTextureR =
+      this.blushColorR === this.blushColorL
+        ? this.blushTextureL
+        : createBlushTexture(this.blushColorR);
+    this.blushL = new PIXI.Sprite(this.blushTextureL);
+    this.blushR = new PIXI.Sprite(this.blushTextureR);
+    this.blushL.anchor.set(0.5);
+    this.blushR.anchor.set(0.5);
+    this.blushL.visible = false;
+    this.blushR.visible = false;
+    this.chinShadowTexture = createChinShadowTexture();
+    this.chinShadow = new PIXI.Sprite(this.chinShadowTexture);
+    this.chinShadow.anchor.set(0.5, 0);
+    this.chinShadow.visible = false;
+    this.mouthOverlay.visible = false;
+
+    try {
+      for (const layer of layers) {
+        this.partOpacities[layer.spec.Id] = layer.baseOpacity;
+      }
+      this.rebuildSceneGraph();
+
+      this.container.addChild(this.contentRoot);
+      this.container.addChild(this.wireframeRoot);
+
+      this.paramIds = parameters.map((p) => p.id);
+      this.partIds = layers.map((l) => l.spec.Id);
+      this.snapshotParams = new Float32Array(this.paramIds.length);
+      this.snapshotParts = new Float32Array(this.partIds.length);
+      this.deformAndUpload();
+    } catch (error) {
+      this.destroy();
+      throw error;
+    }
+  }
+
+  private destroyAuxiliaryMeshes() {
+    for (const item of this.layers) {
+      item.displayMesh.mask = null;
+    }
+    this.chinShadow.mask = null;
+    this.clipParentByLayerId.clear();
+    for (const extra of this.extraPassMeshes) {
+      extra.mesh.mask = null;
+      extra.mesh.parent?.removeChild(extra.mesh);
+      if (!extra.mesh.destroyed) {
+        extra.mesh.destroy({ children: false, texture: false, baseTexture: false });
+      }
+    }
+    this.extraPassMeshes.length = 0;
+    for (const maskMesh of this.maskMeshes) {
+      maskMesh.parent?.removeChild(maskMesh);
+      if (!maskMesh.destroyed) {
+        // Calling mesh.destroy() drops Pixi's shared geometry refCount cleanly while the
+        // source layer's displayMesh remains alive, preventing managed geometry leaks!
+        maskMesh.destroy({ children: false, texture: false, baseTexture: false });
+      }
+    }
+    this.maskMeshes.length = 0;
+  }
+
+  private refreshRoleFlags() {
+    this.hasMouthOpenLayer = this.layers.some(
+      (l) => l.spec.Role === 'mouthOpen' || l.spec.Role === 'mouthCavity',
+    );
+    this.hasEyelidL = this.layers.some((l) => l.spec.Role === 'eyelidL');
+    this.hasEyelidR = this.layers.some((l) => l.spec.Role === 'eyelidR');
+    this.hasClosedEyeL = this.layers.some((l) => l.spec.Role === 'eyeClosedL');
+    this.hasClosedEyeR = this.layers.some((l) => l.spec.Role === 'eyeClosedR');
+    this.hasSeparateNeck = this.layers.some((l) => l.spec.Role === 'neck');
+  }
+
+  private rebuildSceneGraph() {
+    this.destroyAuxiliaryMeshes();
+    this.refreshRoleFlags();
+    this.contentRoot.removeChildren();
+    this.wireframeRoot.removeChildren();
+
+    const layers = this.layers;
+    const headLayerIndex = layers.findIndex(
+      (item) => item.spec.Id === this.document.Rig.Head.Layer,
+    );
     const neckLayerIndex = layers.findIndex((item) => item.spec.Role === 'neck');
-    const bangsLayer = layers.find((item) => item.spec.Role === 'bangs');
+    const bangsLayerIndex = layers.findIndex((item) => item.spec.Role === 'bangs');
+    const bangsLayer = bangsLayerIndex >= 0 ? layers[bangsLayerIndex] : undefined;
     const headRuntimeLayer = headLayerIndex >= 0 ? layers[headLayerIndex] : undefined;
     const neckRuntimeLayer = neckLayerIndex >= 0 ? layers[neckLayerIndex] : undefined;
 
@@ -296,19 +378,6 @@ export class Leaf2DModel {
       this.maskMeshes.push(m);
       return m;
     };
-
-    this.blushTexture = createBlushTexture(doc.Rig.Head.CheekL?.Color ?? '#ff7b94');
-    this.blushL = new PIXI.Sprite(this.blushTexture);
-    this.blushR = new PIXI.Sprite(this.blushTexture);
-    this.blushL.anchor.set(0.5);
-    this.blushR.anchor.set(0.5);
-    this.blushL.visible = false;
-    this.blushR.visible = false;
-    this.chinShadowTexture = createChinShadowTexture();
-    this.chinShadow = new PIXI.Sprite(this.chinShadowTexture);
-    this.chinShadow.anchor.set(0.5, 0);
-    this.chinShadow.visible = false;
-    this.mouthOverlay.visible = false;
 
     // Build optional Dynamic Bangs Forehead Cast Shadow mesh (clipped strictly onto `head` stencil!).
     let bangsShadowMesh: PIXI.Mesh<PIXI.MeshMaterial> | null = null;
@@ -324,31 +393,68 @@ export class Leaf2DModel {
       bangsShadowMesh.alpha = 0.13;
       this.extraPassMeshes.push({
         source: bangsLayer,
+        clipSource: headRuntimeLayer,
         mesh: bangsShadowMesh,
         alphaScale: 0.13,
         kind: 'bangsShadow',
       });
     }
 
+    // Build Authentic Anime `透眉`/`透眼` passes — inserted immediately above `bangsLayer`
+    // in authored draw order so accessories above bangs are never tinted through!
+    const overBangsOverlays: PIXI.Mesh<PIXI.MeshMaterial>[] = [];
+    let bangsMask: PIXI.Mesh<PIXI.MeshMaterial> | null = null;
+    if (bangsLayer) {
+      bangsMask = createAlphaStencilMask(bangsLayer);
+      const overSpecs: { role: Leaf2DLayerSpec['Role']; alpha: number }[] = [
+        { role: 'eyelidL', alpha: 0.22 },
+        { role: 'eyelidR', alpha: 0.22 },
+        { role: 'eyeClosedL', alpha: 0.24 },
+        { role: 'eyeClosedR', alpha: 0.24 },
+        { role: 'browL', alpha: 0.54 },
+        { role: 'browR', alpha: 0.54 },
+      ];
+      for (const spec of overSpecs) {
+        const srcIdx = layers.findIndex((l) => l.spec.Role === spec.role);
+        // Only copy source art authored underneath bangs (which bangs can cover).
+        if (srcIdx < 0 || srcIdx > bangsLayerIndex) continue;
+        const src = layers[srcIdx];
+        const overlay = new PIXI.Mesh(
+          src.displayMesh.geometry,
+          new PIXI.MeshMaterial(src.texture, { alpha: spec.alpha }),
+        );
+        overlay.mask = bangsMask;
+        overBangsOverlays.push(overlay);
+        this.extraPassMeshes.push({
+          source: src,
+          clipSource: bangsLayer,
+          mesh: overlay,
+          alphaScale: spec.alpha,
+          kind: 'overBangs',
+        });
+      }
+    }
+
     layers.forEach((layer, idx) => {
       this.contentRoot.addChild(layer.displayMesh);
       this.wireframeRoot.addChild(layer.wireframeMesh);
-      this.partOpacities[layer.spec.Id] = layer.baseOpacity;
 
-      // When a dedicated `neck` layer exists, place `chinShadow` right above `neck` (strictly behind
-      // both `body` collar and `head` chin, hardware-clipped to the neck silhouette!).
       if (neckLayerIndex >= 0 && idx === neckLayerIndex) {
         this.contentRoot.addChild(this.chinShadow);
       }
 
-      // Place dynamic bangs forehead shadow, cheek blush, and procedural mouth overlay right above `head`
-      // (strictly underneath eyes, brows, and mouth layers!).
       if (idx === headLayerIndex) {
         if (neckLayerIndex < 0) this.contentRoot.addChild(this.chinShadow);
         if (bangsShadowMesh) this.contentRoot.addChild(bangsShadowMesh);
         this.contentRoot.addChild(this.blushL);
         this.contentRoot.addChild(this.blushR);
         this.contentRoot.addChild(this.mouthOverlay);
+      }
+
+      if (idx === bangsLayerIndex) {
+        for (const overlay of overBangsOverlays) {
+          this.contentRoot.addChild(overlay);
+        }
       }
     });
     if (headLayerIndex < 0) {
@@ -368,8 +474,14 @@ export class Leaf2DModel {
       const hlLayer = layers.find((l) => l.spec.Role === hlRole);
       if (eyeLayer && (irisLayer || hlLayer)) {
         const maskMesh = createAlphaStencilMask(eyeLayer);
-        if (irisLayer) irisLayer.displayMesh.mask = maskMesh;
-        if (hlLayer) hlLayer.displayMesh.mask = maskMesh;
+        if (irisLayer) {
+          irisLayer.displayMesh.mask = maskMesh;
+          this.clipParentByLayerId.set(irisLayer.spec.Id, eyeLayer);
+        }
+        if (hlLayer) {
+          hlLayer.displayMesh.mask = maskMesh;
+          this.clipParentByLayerId.set(hlLayer.spec.Id, eyeLayer);
+        }
       }
     }
 
@@ -380,8 +492,14 @@ export class Leaf2DModel {
       const teethLayer = layers.find((l) => l.spec.Role === 'mouthTeeth');
       if (tongueLayer || teethLayer) {
         const cavMask = createAlphaStencilMask(mouthCavLayer);
-        if (tongueLayer) tongueLayer.displayMesh.mask = cavMask;
-        if (teethLayer) teethLayer.displayMesh.mask = cavMask;
+        if (tongueLayer) {
+          tongueLayer.displayMesh.mask = cavMask;
+          this.clipParentByLayerId.set(tongueLayer.spec.Id, mouthCavLayer);
+        }
+        if (teethLayer) {
+          teethLayer.displayMesh.mask = cavMask;
+          this.clipParentByLayerId.set(teethLayer.spec.Id, mouthCavLayer);
+        }
       }
     }
 
@@ -395,46 +513,22 @@ export class Leaf2DModel {
     if (bangsShadowMesh && headRuntimeLayer) {
       bangsShadowMesh.mask = createAlphaStencilMask(headRuntimeLayer);
     }
+  }
 
-    // 5. Authentic Anime `透眉` (translucent brows at 54%) & `透眼` (translucent upper lashes at 22%)
-    //    strictly clipped onto `bangs` pixels so expressions read cleanly through anime bangs
-    //    WITHOUT ever double-darkening uncovered forehead skin!
-    if (bangsLayer) {
-      const bangsMask = createAlphaStencilMask(bangsLayer);
-      const overSpecs: { role: Leaf2DLayerSpec['Role']; alpha: number }[] = [
-        { role: 'eyelidL', alpha: 0.22 },
-        { role: 'eyelidR', alpha: 0.22 },
-        { role: 'eyeClosedL', alpha: 0.24 },
-        { role: 'eyeClosedR', alpha: 0.24 },
-        { role: 'browL', alpha: 0.54 },
-        { role: 'browR', alpha: 0.54 },
-      ];
-      for (const spec of overSpecs) {
-        const src = layers.find((l) => l.spec.Role === spec.role);
-        if (!src) continue;
-        const overlay = new PIXI.Mesh(
-          src.displayMesh.geometry,
-          new PIXI.MeshMaterial(src.texture, { alpha: spec.alpha }),
-        );
-        overlay.mask = bangsMask;
-        this.contentRoot.addChild(overlay);
-        this.extraPassMeshes.push({
-          source: src,
-          mesh: overlay,
-          alphaScale: spec.alpha,
-          kind: 'overBangs',
-        });
-      }
-    }
-
-    this.container.addChild(this.contentRoot);
-    this.container.addChild(this.wireframeRoot);
-
-    this.paramIds = parameters.map((p) => p.id);
-    this.partIds = layers.map((l) => l.spec.Id);
-    this.snapshotParams = new Float32Array(this.paramIds.length);
-    this.snapshotParts = new Float32Array(this.partIds.length);
-    this.deformAndUpload();
+  private syncBlushTextures() {
+    const nextL = this.document.Rig.Head.CheekL?.Color ?? '#ff7b94';
+    const nextR = this.document.Rig.Head.CheekR?.Color ?? nextL;
+    if (nextL === this.blushColorL && nextR === this.blushColorR) return;
+    const oldL = this.blushTextureL;
+    const oldR = this.blushTextureR;
+    this.blushColorL = nextL;
+    this.blushColorR = nextR;
+    this.blushTextureL = createBlushTexture(nextL);
+    this.blushTextureR = nextR === nextL ? this.blushTextureL : createBlushTexture(nextR);
+    this.blushL.texture = this.blushTextureL;
+    this.blushR.texture = this.blushTextureR;
+    if (oldR !== oldL && oldR.baseTexture) oldR.destroy(true);
+    if (oldL.baseTexture) oldL.destroy(true);
   }
 
   static async create(
@@ -548,6 +642,7 @@ export class Leaf2DModel {
           undefined,
           PIXI.DRAW_MODES.LINES,
         );
+        wireframeMesh.alpha = 0.22;
 
         runtimeLayers.push({
           spec,
@@ -631,8 +726,13 @@ export class Leaf2DModel {
 
   /** Updates rig landmarks, layer transforms/order, or physics live (used by the Live2D Studio). */
   applyDocumentPatch(patch: Partial<Pick<Leaf2DDocument, 'Rig' | 'Layers' | 'Physics'>>) {
+    let needsSceneRebuild = false;
     if (patch.Rig) {
+      if (patch.Rig.Head.Layer !== this.document.Rig.Head.Layer) {
+        needsSceneRebuild = true;
+      }
       this.document.Rig = structuredClone(patch.Rig);
+      this.syncBlushTextures();
     }
     if (patch.Physics) {
       this.document.Physics = structuredClone(patch.Physics);
@@ -642,11 +742,15 @@ export class Leaf2DModel {
     }
     if (patch.Layers) {
       const runtimeById = new Map(this.layers.map((item) => [item.spec.Id, item]));
+      const prevOrder = this.layers.map((item) => item.spec.Id);
       const reordered: RuntimeLayer[] = [];
       for (const updated of patch.Layers) {
         const existing = this.layerMap.get(updated.Id);
         const runtime = runtimeById.get(updated.Id);
         if (!existing || !runtime) continue;
+        if (existing.Role !== updated.Role) {
+          needsSceneRebuild = true;
+        }
         existing.Name = updated.Name;
         existing.Scale = updated.Scale;
         existing.Rotation = updated.Rotation;
@@ -660,31 +764,22 @@ export class Leaf2DModel {
         existing.Sway = updated.Sway ? structuredClone(updated.Sway) : undefined;
         runtime.baseOpacity = existing.Visible === false ? 0 : (existing.Opacity ?? 1);
         runtime.displayMesh.visible = existing.Visible !== false;
+        if (this.userPartOpacities[existing.Id] === undefined) {
+          this.partOpacities[existing.Id] = runtime.baseOpacity;
+        }
         reordered.push(runtime);
       }
       if (reordered.length === this.layers.length) {
-        this.layers.splice(0, this.layers.length, ...reordered);
-        this.document.Layers = reordered.map((r) => r.spec);
-        this.contentRoot.removeChildren();
-        this.wireframeRoot.removeChildren();
-        const headIdx = this.layers.findIndex(
-          (item) => item.spec.Id === this.document.Rig.Head.Layer,
-        );
-        this.layers.forEach((layer, idx) => {
-          this.contentRoot.addChild(layer.displayMesh);
-          this.wireframeRoot.addChild(layer.wireframeMesh);
-          if (idx === headIdx) {
-            this.contentRoot.addChild(this.blushL);
-            this.contentRoot.addChild(this.blushR);
-            this.contentRoot.addChild(this.mouthOverlay);
-          }
-        });
-        if (headIdx < 0) {
-          this.contentRoot.addChild(this.blushL);
-          this.contentRoot.addChild(this.blushR);
-          this.contentRoot.addChild(this.mouthOverlay);
+        const orderChanged = reordered.some((item, idx) => item.spec.Id !== prevOrder[idx]);
+        if (orderChanged) {
+          this.layers.splice(0, this.layers.length, ...reordered);
+          this.document.Layers = reordered.map((r) => r.spec);
+          needsSceneRebuild = true;
         }
       }
+    }
+    if (needsSceneRebuild) {
+      this.rebuildSceneGraph();
     }
     this.deformAndUpload();
   }
@@ -961,6 +1056,14 @@ export class Leaf2DModel {
         effectiveOpacity *= clamp(this.values.ParamCheek ?? 0, 0, 1);
       }
 
+      const clipParent = this.clipParentByLayerId.get(spec.Id);
+      if (clipParent) {
+        const parentOpacity = this.partOpacities[clipParent.spec.Id] ?? clipParent.baseOpacity;
+        if (parentOpacity <= 0.001) {
+          effectiveOpacity = 0;
+        }
+      }
+
       item.displayMesh.visible = effectiveOpacity > 0.001;
       // Set `displayMesh.alpha` (NOT only `shader.alpha`) because PixiJS `_renderDefault` overwrites
       // `shader.alpha` with `worldAlpha` on every unbatched mesh draw!
@@ -994,9 +1097,11 @@ export class Leaf2DModel {
     for (const extra of this.extraPassMeshes) {
       const srcVis = extra.source.displayMesh.visible;
       const srcAlpha = extra.source.displayMesh.alpha;
+      const clipVis = extra.clipSource ? extra.clipSource.displayMesh.visible : true;
+      const clipAlpha = extra.clipSource ? extra.clipSource.displayMesh.alpha : 1;
       if (extra.kind === 'bangsShadow') {
         const nextAlpha = srcAlpha * headAlphaNow * extra.alphaScale;
-        extra.mesh.visible = srcVis && headAlphaNow > 0.05 && nextAlpha > 0.005;
+        extra.mesh.visible = srcVis && clipVis && headAlphaNow > 0.05 && nextAlpha > 0.005;
         extra.mesh.alpha = nextAlpha;
         extra.mesh.shader.alpha = nextAlpha;
         extra.mesh.position.set(
@@ -1004,8 +1109,8 @@ export class Leaf2DModel {
           (5.5 + angleYNow * 0.08) * (headLayer?.Scale ?? 1),
         );
       } else {
-        const nextAlpha = srcAlpha * extra.alphaScale;
-        extra.mesh.visible = srcVis && nextAlpha > 0.005;
+        const nextAlpha = srcAlpha * clipAlpha * extra.alphaScale;
+        extra.mesh.visible = srcVis && clipVis && nextAlpha > 0.005;
         extra.mesh.alpha = nextAlpha;
         extra.mesh.shader.alpha = nextAlpha;
       }
@@ -1028,11 +1133,19 @@ export class Leaf2DModel {
     const totalRotRad = Math.atan2(headOverlayMat[1], headOverlayMat[0]);
 
     // 0. Dynamic Chin-Cast Neck Shadow (hardware-clipped onto `neck` silhouette!).
+    const neckLayer = this.layers.find((l) => l.spec.Role === 'neck');
+    const neckOpacity = neckLayer
+      ? (this.partOpacities[neckLayer.spec.Id] ?? neckLayer.baseOpacity)
+      : headOpacity;
     const neckPt = this.document.Rig.Neck.Point;
     const angleX = this.values.ParamAngleX ?? 0;
     const angleY = this.values.ParamAngleY ?? 0;
     const turnIntensity = clamp((Math.abs(angleX) + Math.abs(angleY)) / 24, 0, 1);
-    if (headOpacity > 0.05 && (this.hasSeparateNeck || turnIntensity > 0.04 || angleY < -1)) {
+    if (
+      headOpacity > 0.05 &&
+      neckOpacity > 0.01 &&
+      (this.hasSeparateNeck || turnIntensity > 0.04 || angleY < -1)
+    ) {
       const chinY = headRig.NeckFade[0];
       const shadowPt = transformHeadPointToScene(
         neckPt[0] + angleX * 0.14,
@@ -1051,7 +1164,9 @@ export class Leaf2DModel {
       const pitchBoost = angleY < 0 ? clamp(-angleY / 22, 0, 0.45) : 0;
       const baseAlpha = this.hasSeparateNeck ? 0.2 : 0;
       this.chinShadow.alpha =
-        clamp(baseAlpha + turnIntensity * 0.3 + pitchBoost * 0.42, 0, 0.56) * headOpacity;
+        clamp(baseAlpha + turnIntensity * 0.3 + pitchBoost * 0.42, 0, 0.56) *
+        headOpacity *
+        neckOpacity;
     } else {
       this.chinShadow.visible = false;
     }
@@ -1198,22 +1313,7 @@ export class Leaf2DModel {
   destroy() {
     if (this.disposed) return;
     this.disposed = true;
-    for (const item of this.layers) {
-      item.displayMesh.mask = null;
-    }
-    this.chinShadow.mask = null;
-    for (const extra of this.extraPassMeshes) {
-      extra.mesh.mask = null;
-      extra.mesh.parent?.removeChild(extra.mesh);
-      extra.mesh.material.destroy();
-    }
-    this.extraPassMeshes.length = 0;
-    for (const maskMesh of this.maskMeshes) {
-      // Detach before destroying so shared geometry stays owned by the source layer.
-      maskMesh.parent?.removeChild(maskMesh);
-      maskMesh.material.destroy();
-    }
-    this.maskMeshes.length = 0;
+    this.destroyAuxiliaryMeshes();
     for (const item of this.layers) {
       if (!item.displayMesh.destroyed) item.displayMesh.destroy({ children: true });
       if (!item.wireframeMesh.destroyed) item.wireframeMesh.destroy({ children: true });
@@ -1221,7 +1321,10 @@ export class Leaf2DModel {
     }
     if (!this.blushL.destroyed) this.blushL.destroy();
     if (!this.blushR.destroyed) this.blushR.destroy();
-    if (this.blushTexture.baseTexture) this.blushTexture.destroy(true);
+    if (this.blushTextureR !== this.blushTextureL && this.blushTextureR.baseTexture) {
+      this.blushTextureR.destroy(true);
+    }
+    if (this.blushTextureL.baseTexture) this.blushTextureL.destroy(true);
     if (!this.chinShadow.destroyed) this.chinShadow.destroy();
     if (this.chinShadowTexture.baseTexture) this.chinShadowTexture.destroy(true);
     if (!this.mouthOverlay.destroyed) this.mouthOverlay.destroy();

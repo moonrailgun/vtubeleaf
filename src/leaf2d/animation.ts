@@ -272,8 +272,9 @@ export class Leaf2DMotionPlayer {
       if (state.fadeIn > 0 && state.elapsed < state.fadeIn) {
         weight = Math.min(weight, cosineEase(state.elapsed / state.fadeIn));
       }
-      if (state.fadeOut > 0 && !state.finished && state.duration - state.elapsed < state.fadeOut) {
-        weight = Math.min(weight, cosineEase((state.duration - state.elapsed) / state.fadeOut));
+      if (state.fadeOut > 0 && state.duration - state.elapsed < state.fadeOut) {
+        const remaining = Math.max(0, state.duration - state.elapsed);
+        weight = Math.min(weight, cosineEase(remaining / state.fadeOut));
       }
     }
 

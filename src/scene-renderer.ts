@@ -159,13 +159,13 @@ export class SceneLayers {
     this.root.sortableChildren = true;
   }
 
-  async load(composition: Composition, models: ModelInfo[]) {
+  async load(composition: Composition, models: ModelInfo[], force = false) {
     const signature = JSON.stringify([
       composition.backgroundImage,
       composition.items.map(({ id, kind, source }) => [id, kind, source]),
     ]);
     const generation = ++this.generation;
-    if (this.signature === signature) return;
+    if (!force && this.signature === signature) return;
     const visuals: Visual[] = [];
     try {
       if (composition.backgroundImage) visuals.push(await imageAsset(composition.backgroundImage));

@@ -63,6 +63,74 @@ export function computeBones(
   return { root, body, head };
 }
 
+function invertAffine2D(m: Affine2D): Affine2D {
+  const det = m[0] * m[3] - m[1] * m[2];
+  if (Math.abs(det) < 1e-12) return [1, 0, 0, 1, 0, 0];
+  const inv = 1 / det;
+  return [
+    m[3] * inv,
+    -m[1] * inv,
+    -m[2] * inv,
+    m[0] * inv,
+    (m[2] * m[5] - m[3] * m[4]) * inv,
+    (m[1] * m[4] - m[0] * m[5]) * inv,
+  ];
+}
+
+function resolveDefaultLayerDepth(
+  layer: Leaf2DLayerSpec,
+  hairRig: Leaf2DDocument['Rig']['Hair'],
+): number {
+  const role = layer.Role;
+  return (
+    layer.Depth ??
+    (role === 'backHair' || role === 'hairTailL' || role === 'hairTailR'
+      ? -0.32
+      : role === 'earL' || role === 'earR'
+        ? -0.22
+        : role === 'nose'
+          ? 1.22
+          : role === 'bangs' || role === 'hair' || role === 'hairSideL' || role === 'hairSideR'
+            ? (hairRig?.Depth ?? 1.12)
+            : 1)
+  );
+}
+
+function getHeadRoleFlags(doc: Leaf2DDocument) {
+  let hasSeparateNeck = false;
+  let hasSeparateEars = false;
+  let hasSeparateEyeL = false;
+  let hasSeparateEyeR = false;
+  let hasSeparateIrisL = false;
+  let hasSeparateIrisR = false;
+  let hasSeparateBrowL = false;
+  let hasSeparateBrowR = false;
+  let hasSeparateMouth = false;
+  for (const l of doc.Layers) {
+    const r = l.Role;
+    if (r === 'neck') hasSeparateNeck = true;
+    else if (r === 'earL' || r === 'earR') hasSeparateEars = true;
+    else if (r === 'eyeL' || r === 'eyelidL') hasSeparateEyeL = true;
+    else if (r === 'eyeR' || r === 'eyelidR') hasSeparateEyeR = true;
+    else if (r === 'irisL') hasSeparateIrisL = true;
+    else if (r === 'irisR') hasSeparateIrisR = true;
+    else if (r === 'browL') hasSeparateBrowL = true;
+    else if (r === 'browR') hasSeparateBrowR = true;
+    else if (r === 'mouth' || r === 'mouthOpen' || r === 'mouthCavity') hasSeparateMouth = true;
+  }
+  return {
+    hasSeparateNeck,
+    hasSeparateEars,
+    hasSeparateEyeL,
+    hasSeparateEyeR,
+    hasSeparateIrisL,
+    hasSeparateIrisR,
+    hasSeparateBrowL,
+    hasSeparateBrowR,
+    hasSeparateMouth,
+  };
+}
+
 /**
  * Applies tilted elliptical eye/mouth squash, optional smile curvature, and eyeball gaze shift.
  * Mutates `out` in-place to avoid allocating per-vertex arrays.
@@ -106,29 +174,40 @@ function applyEllipse(
     v -= gazeY * ry * 0.16 * inner;
   }
 
-  // Eye smile curves the lower lid gently upward into a joyful "^" arc.
-  if (smile > 0.001) {
-    const lowerWeight = smoothstep(-0.2, 0.7, nv) * smoothstep(falloff * 0.9, 0.65, d);
-    const arch = Math.max(0, 1 - nu * nu * 0.85);
-    v -= smile * ry * 0.32 * lowerWeight * arch;
-  }
-
   const clampedOpen = clamp(open, 0, 1.25);
   const close = 1 - clampedOpen;
+
+  // Eye smile curves the lower lid gently upward when open; smoothly hands off to the curved
+  // shut-eye centerline as the eye closes so vertical vertex ordering stays strictly monotonic
+  // (zero inverted triangles even at open=0, smile=1!).
+  if (smile > 0.001) {
+    const openSmileFactor = smoothstep(0.05, 0.55, clampedOpen);
+    if (openSmileFactor > 1e-4) {
+      const lowerWeight = smoothstep(-0.2, 0.75, nv) * smoothstep(falloff * 0.9, 0.65, d);
+      const arch = Math.max(0, 1 - nu * nu * 0.85);
+      v -= smile * ry * 0.24 * openSmileFactor * lowerWeight * arch;
+    }
+  }
+
   if (Math.abs(close) > 1e-4) {
     const w = smoothstep(falloff, 0.95, d);
-    const lidV = (ellipse.Lid ?? 0.32) * ry;
+    const lidBaseV = (ellipse.Lid ?? 0.32) * ry;
     if (close > 0) {
-      // Closing eye/mouth: squash toward lash/lip line without ever inverting vertex order.
-      v = lidV + (v - lidV) * (1 - close * w * keep);
-      // Slight smiling/natural curve when closed so shut eyes look expressive rather than flat.
-      if (smile > 0.01) {
-        const curve = Math.max(0, 1 - nu * nu);
-        v -= close * smile * ry * 0.16 * curve * smoothstep(1.3, 0.2, d);
-      }
+      // Purely horizontal (`nu`-only) smile arch on the shut-lid centerline guarantees ∂v_out/∂v > 0
+      // everywhere across the squashed eye region!
+      const smileArc =
+        smile > 0.001
+          ? smile *
+            ry *
+            0.18 *
+            Math.max(0, 1 - nu * nu * 0.85) *
+            smoothstep(1.35, 0.55, Math.abs(nu))
+          : 0;
+      const lidTargetV = lidBaseV - smileArc;
+      v = lidTargetV + (v - lidTargetV) * (1 - close * w * keep);
     } else {
       // Surprised / wide open (> 1.0): gently open vertically around center.
-      v = lidV + (v - lidV) * (1 - close * w * 0.38);
+      v = lidBaseV + (v - lidBaseV) * (1 - close * w * 0.38);
     }
   }
 
@@ -262,12 +341,13 @@ function applySkull3D(
     // Fade yaw-side ear recess smoothly to zero at `yaw = 0` so pitching never snaps across zero yaw!
     const yawFade = smoothstep(0, 0.08, Math.abs(sinYaw));
     if (!hasSeparateEars && yawFade > 1e-5) {
-      // Only the FAR ear tucks behind cheek when ears aren't separated onto their own layers.
-      const earLat = smoothstep(0.82, 1.02, Math.abs(u));
-      const earVert = smoothstep(-0.18, 0.04, v) * smoothstep(0.52, 0.3, v);
-      const farMask = smoothstep(-0.05, 0.35, u * turnSign);
+      // Only the FAR ear tucks gently behind cheek when ears aren't separated onto their own layers.
+      // Wide radial transition + bounded depth step preserves positive triangle winding even on wide ellipses!
+      const earLat = smoothstep(0.72, 1.28, Math.abs(u));
+      const earVert = smoothstep(-0.22, 0.06, v) * smoothstep(0.56, 0.28, v);
+      const farMask = smoothstep(-0.08, 0.42, u * turnSign);
       const farEarW = earLat * earVert * farMask * yawFade;
-      z = z * (1 - farEarW) - 0.14 * farEarW;
+      z *= 1 - 0.35 * farEarW;
     }
   }
 
@@ -502,8 +582,9 @@ function applyHairWave(
   } else {
     const angle = (primary * rootWeight + tipLag * sWave) * sway.Amplitude;
     rotatePointInPlace(x, y, sway.Pivot[0], sway.Pivot[1], angle, out);
-    // Subtle lateral S-whip displacement at the hair tips for realistic silk flow!
-    out[0] += tipLag * sWave * len * 0.085;
+    // Subtle lateral S-whip displacement scaled continuously by authored Amplitude (0 => exact rest!).
+    const ampScale = clamp(sway.Amplitude / 0.16, -2, 2);
+    out[0] += tipLag * sWave * len * 0.085 * ampScale;
   }
 }
 
@@ -588,15 +669,15 @@ export function transformHeadPointToScene(
   const headRig = doc.Rig.Head;
   const thx = (params.ParamAngleX ?? 0) * DEG * 0.46;
   const thy = (params.ParamAngleY ?? 0) * DEG * 0.34;
-  const hasSeparateEyeL = doc.Layers.some((l) => l.Role === 'eyeL');
-  const hasSeparateEyeR = doc.Layers.some((l) => l.Role === 'eyeR');
-  const hasSeparateBrowL = doc.Layers.some((l) => l.Role === 'browL');
-  const hasSeparateBrowR = doc.Layers.some((l) => l.Role === 'browR');
-  const hasSeparateMouth = doc.Layers.some(
-    (l) => l.Role === 'mouth' || l.Role === 'mouthOpen' || l.Role === 'mouthCavity',
-  );
-  const hasSeparateEars = doc.Layers.some((l) => l.Role === 'earL' || l.Role === 'earR');
-  const hasSeparateNeck = doc.Layers.some((l) => l.Role === 'neck');
+  const {
+    hasSeparateEyeL,
+    hasSeparateEyeR,
+    hasSeparateBrowL,
+    hasSeparateBrowR,
+    hasSeparateMouth,
+    hasSeparateEars,
+    hasSeparateNeck,
+  } = getHeadRoleFlags(doc);
 
   // Apply the exact same head-mesh facial morphs before 3D skull projection so procedural blush,
   // chin shadow, and mouth overlays stay glued to the actual deformed skin surface!
@@ -661,8 +742,17 @@ export function transformHeadPointToScene(
     disp,
     hasSeparateEars,
   );
-  const qx = mx + disp[0] * neckW;
-  const qy = my + disp[1] * neckW;
+  let qx = mx + disp[0] * neckW;
+  let qy = my + disp[1] * neckW;
+  if (headLayer.Sway?.length) {
+    for (let s = 0; s < headLayer.Sway.length; s++) {
+      const spec = headLayer.Sway[s];
+      const paramId = spec.Param ?? headLayer.PhysicsParam ?? 'ParamHairBack';
+      applySway(qx, qy, spec, params[paramId] ?? 0, tmp);
+      qx = tmp[0];
+      qy = tmp[1];
+    }
+  }
   const m = Mat2D.mul(bones[headLayer.Bone] ?? bones.head, layerMatrix(headLayer));
   return Mat2D.apply(m, qx, qy);
 }
@@ -723,26 +813,18 @@ export function deformLayerVertices(
   const hairRig = doc.Rig.Hair;
 
   const role = layer.Role;
-  const hasSeparateNeck = doc.Layers.some((l) => l.Role === 'neck');
-  const hasSeparateEars = doc.Layers.some((l) => l.Role === 'earL' || l.Role === 'earR');
-  const hasSeparateEyeL = doc.Layers.some((l) => l.Role === 'eyeL' || l.Role === 'eyelidL');
-  const hasSeparateEyeR = doc.Layers.some((l) => l.Role === 'eyeR' || l.Role === 'eyelidR');
-  const hasSeparateIrisL = doc.Layers.some((l) => l.Role === 'irisL');
-  const hasSeparateIrisR = doc.Layers.some((l) => l.Role === 'irisR');
-  const hasSeparateBrowL = doc.Layers.some((l) => l.Role === 'browL');
-  const hasSeparateBrowR = doc.Layers.some((l) => l.Role === 'browR');
-  const hasSeparateMouth = doc.Layers.some((l) => l.Role === 'mouth' || l.Role === 'mouthOpen');
-  const depth =
-    layer.Depth ??
-    (role === 'backHair' || role === 'hairTailL' || role === 'hairTailR'
-      ? -0.32
-      : role === 'earL' || role === 'earR'
-        ? -0.22
-        : role === 'nose'
-          ? 1.22
-          : role === 'bangs' || role === 'hair' || role === 'hairSideL' || role === 'hairSideR'
-            ? (hairRig?.Depth ?? 1.12)
-            : 1);
+  const {
+    hasSeparateNeck,
+    hasSeparateEars,
+    hasSeparateEyeL,
+    hasSeparateEyeR,
+    hasSeparateIrisL,
+    hasSeparateIrisR,
+    hasSeparateBrowL,
+    hasSeparateBrowR,
+    hasSeparateMouth,
+  } = getHeadRoleFlags(doc);
+  const depth = resolveDefaultLayerDepth(layer, hairRig);
   const sways = layer.Sway;
   const isFacialRole =
     role === 'head' ||
@@ -771,22 +853,60 @@ export function deformLayerVertices(
   const headSphere = isFacialRole ? headRig.Sphere : (hairRig?.Sphere ?? headRig.Sphere);
   const parallaxDepth = isFacialRole ? depth : depth * ctx.headParallaxRatio;
   // Precompute sibling references for seamless multi-layer attachment seams (neck <-> head/body,
-  // ear <-> cheek, tail <-> backHair).
+  // ear <-> cheek, tail <-> backHair / bangs / head).
   const headLayerSpec =
     ctx.layerMap?.get(headRig.Layer) ?? doc.Layers.find((l) => l.Id === headRig.Layer);
-  const headSurfaceDepth = headLayerSpec?.Depth ?? 1;
+  const headSurfaceDepth = headLayerSpec ? resolveDefaultLayerDepth(headLayerSpec, hairRig) : 1;
   const bodyLayerSpec = doc.Layers.find((l) => l.Role === 'body');
-  const bodySurfaceDepth = bodyLayerSpec?.Depth ?? 0.6;
+  const bodySurfaceDepth = bodyLayerSpec ? resolveDefaultLayerDepth(bodyLayerSpec, hairRig) : 1;
   const backHairLayerSpec = doc.Layers.find((l) => l.Role === 'backHair');
+  const bangsLayerSpec = doc.Layers.find((l) => l.Role === 'bangs' || l.Role === 'hair');
+  const hairSphereForParallax = hairRig?.Sphere ?? headRig.Sphere;
+  const computeParallaxRatioFor = (targetSpec: Leaf2DLayerSpec): number =>
+    headLayerSpec && targetSpec.Scale > 0 && hairSphereForParallax.Radius[0] > 0
+      ? (headLayerSpec.Scale * headRig.Sphere.Radius[0]) /
+        (targetSpec.Scale * hairSphereForParallax.Radius[0])
+      : 1;
   const backHairRootDepth =
     backHairLayerSpec != null
       ? (() => {
-          const bd = (backHairLayerSpec.Depth ?? -0.22) * ctx.headParallaxRatio;
+          const bd =
+            resolveDefaultLayerDepth(backHairLayerSpec, hairRig) *
+            computeParallaxRatioFor(backHairLayerSpec);
           return bd > 0 ? -bd * 0.55 : bd;
         })()
       : null;
-  // For `neck` 3-tier Body -> Neck -> Head FK, precompute live `head` world transform in this layer's space!
-  const neckHeadMat = role === 'neck' ? Mat2D.mul(bones.head, layerMatrix(layer)) : undefined;
+  const fallbackTailAttachDepth =
+    backHairRootDepth === null
+      ? Math.min(
+          headSurfaceDepth,
+          bangsLayerSpec != null
+            ? resolveDefaultLayerDepth(bangsLayerSpec, hairRig) *
+                computeParallaxRatioFor(bangsLayerSpec)
+            : headSurfaceDepth,
+        ) * 0.92
+      : null;
+
+  // For `neck` 3-tier Body -> Neck -> Head FK, map each neck rest point into common scene rest
+  // space -> sibling local space so mismatched layer Positions, Scales, Spheres, or defaults still
+  // meet with 0px endpoint error!
+  let neckToHeadLocal: Affine2D | undefined;
+  let neckToBodyLocal: Affine2D | undefined;
+  let neckHeadWorldMat: Affine2D | undefined;
+  let neckBodyWorldMat: Affine2D | undefined;
+  let neckFadeTop = headRig.NeckFade[0];
+  let neckFadeBot = headRig.NeckFade[1];
+  if (role === 'neck') {
+    const neckRestMat = layerMatrix(layer);
+    const headRestMat = headLayerSpec ? layerMatrix(headLayerSpec) : neckRestMat;
+    const bodyRestMat = bodyLayerSpec ? layerMatrix(bodyLayerSpec) : neckRestMat;
+    neckToHeadLocal = Mat2D.mul(invertAffine2D(headRestMat), neckRestMat);
+    neckToBodyLocal = Mat2D.mul(invertAffine2D(bodyRestMat), neckRestMat);
+    neckHeadWorldMat = Mat2D.mul(bones[headLayerSpec?.Bone ?? 'head'] ?? bones.head, headRestMat);
+    neckBodyWorldMat = Mat2D.mul(bones[bodyLayerSpec?.Bone ?? 'body'] ?? bones.body, bodyRestMat);
+    neckFadeTop = headRig.NeckFade[0];
+    neckFadeBot = headRig.NeckFade[1];
+  }
 
   const tmp: [number, number] = [0, 0];
   const disp: [number, number] = [0, 0];
@@ -877,21 +997,28 @@ export function deformLayerVertices(
         y += disp[1] * neckW;
       }
     } else if (role === 'neck') {
-      // Unified Body -> Neck -> Head 3-tier smooth FK bend:
-      // Lower endpoint matches the actual posed `body` surface (including torso projection & breath);
-      // upper endpoint matches the actual posed `head` surface!
-      if (neckHeadMat) {
-        const tBend = smoothstep(headRig.NeckFade[1], headRig.NeckFade[0], y);
-        let bodyXLocal = x;
-        let bodyYLocal = y;
+      // Unified Body -> Neck -> Head 3-tier smooth FK bend in common rest coordinates:
+      // Lower endpoint matches the actual posed `body` surface; upper endpoint matches `head`!
+      if (neckToHeadLocal && neckToBodyLocal && neckHeadWorldMat && neckBodyWorldMat) {
+        const hx0 = neckToHeadLocal[0] * x + neckToHeadLocal[2] * y + neckToHeadLocal[4];
+        const hy0 = neckToHeadLocal[1] * x + neckToHeadLocal[3] * y + neckToHeadLocal[5];
+        const bx0 = neckToBodyLocal[0] * x + neckToBodyLocal[2] * y + neckToBodyLocal[4];
+        const by0 = neckToBodyLocal[1] * x + neckToBodyLocal[3] * y + neckToBodyLocal[5];
+
+        const tRaw = clamp((neckFadeBot - hy0) / Math.max(1, neckFadeBot - neckFadeTop), 0, 1);
+        // Linear-weighted bend keeps slope bounded across neckFade without shifting endpoints!
+        const tBend = 0.85 * tRaw + 0.15 * (tRaw * tRaw * (3 - 2 * tRaw));
+
+        let bodyXLocal = bx0;
+        let bodyYLocal = by0;
         if (bodyRig?.BreathY) {
           const bw = smoothstep(bodyRig.BreathY[0], bodyRig.BreathY[1], bodyYLocal);
           bodyYLocal -= (breath * 4.6 + bustY * 3.2) * bw;
         }
         if (bodyRig?.Sphere) {
           applySkull3D(
-            rest[i],
-            rest[i + 1],
+            bx0,
+            by0,
             bodyRig.Sphere,
             bodyX * DEG * 0.65,
             bodyY * DEG * 0.45,
@@ -902,16 +1029,18 @@ export function deformLayerVertices(
           bodyXLocal += disp[0];
           bodyYLocal += disp[1];
         }
-        const bx = m0 * bodyXLocal + m2 * bodyYLocal + m4;
-        const by = m1 * bodyXLocal + m3 * bodyYLocal + m5;
+        const bx =
+          neckBodyWorldMat[0] * bodyXLocal + neckBodyWorldMat[2] * bodyYLocal + neckBodyWorldMat[4];
+        const by =
+          neckBodyWorldMat[1] * bodyXLocal + neckBodyWorldMat[3] * bodyYLocal + neckBodyWorldMat[5];
 
-        let hx = x;
-        let hy = y;
+        let hx = hx0;
+        let hy = hy0;
         if (tBend > 1e-4) {
           applySkull3D(
-            rest[i],
-            rest[i + 1],
-            headSphere,
+            hx0,
+            hy0,
+            headRig.Sphere,
             thx,
             thy,
             headSurfaceDepth,
@@ -922,8 +1051,8 @@ export function deformLayerVertices(
           hx += dispAlt[0];
           hy += dispAlt[1];
         }
-        const wx = neckHeadMat[0] * hx + neckHeadMat[2] * hy + neckHeadMat[4];
-        const wy = neckHeadMat[1] * hx + neckHeadMat[3] * hy + neckHeadMat[5];
+        const wx = neckHeadWorldMat[0] * hx + neckHeadWorldMat[2] * hy + neckHeadWorldMat[4];
+        const wy = neckHeadWorldMat[1] * hx + neckHeadWorldMat[3] * hy + neckHeadWorldMat[5];
         out[i] = bx + (wx - bx) * tBend;
         out[i + 1] = by + (wy - by) * tBend;
         continue;
@@ -1141,22 +1270,54 @@ export function deformLayerVertices(
         x = tmp[0];
         y = tmp[1];
       }
-      // Keep backHair and twin-tails pinned seamlessly at the tail root when a separate `backHair`
-      // exists, blending smoothly from `backHair`'s depth at the pivot to the tail's authored depth!
+      // Keep backHair and twin-tails pinned seamlessly at the tail root!
+      // When a dedicated `backHair` exists, blend from `backHair`'s depth at the pivot into the
+      // tail's authored depth; when `backHair` is absent (e.g. bundled Leafy), pin the tail root
+      // to the posed bangs/head attachment surface so ±30° yaw never detaches the ponytail cap!
       let backDepth = parallaxDepth > 0 ? -parallaxDepth * 0.55 : parallaxDepth;
-      if (backHairRootDepth !== null && (role === 'hairTailL' || role === 'hairTailR')) {
+      if (role === 'hairTailL' || role === 'hairTailR') {
         const tailSpec = role === 'hairTailL' ? tailL : tailR;
         if (tailSpec) {
           const dRoot =
             Math.hypot(rest[i] - tailSpec.Pivot[0], rest[i + 1] - tailSpec.Pivot[1]) /
             Math.max(1, tailSpec.Length);
-          const blend = smoothstep(0.02, 0.38, dRoot);
-          backDepth = backHairRootDepth + (backDepth - backHairRootDepth) * blend;
+          if (backHairRootDepth !== null) {
+            const blend = smoothstep(0.02, 0.38, dRoot);
+            backDepth = backHairRootDepth + (backDepth - backHairRootDepth) * blend;
+            applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', disp);
+            x += disp[0];
+            y += disp[1];
+          } else if (fallbackTailAttachDepth !== null) {
+            const blend = smoothstep(0.04, 0.36, dRoot);
+            applySkull3D(
+              rest[i],
+              rest[i + 1],
+              headSphere,
+              thx,
+              thy,
+              fallbackTailAttachDepth,
+              bangsLayerSpec ? 'hair' : 'head',
+              disp,
+              hasSeparateEars,
+            );
+            applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', dispAlt);
+            x += disp[0] + (dispAlt[0] - disp[0]) * blend;
+            y += disp[1] + (dispAlt[1] - disp[1]) * blend;
+          } else {
+            applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', disp);
+            x += disp[0];
+            y += disp[1];
+          }
+        } else {
+          applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', disp);
+          x += disp[0];
+          y += disp[1];
         }
+      } else {
+        applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', disp);
+        x += disp[0];
+        y += disp[1];
       }
-      applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', disp);
-      x += disp[0];
-      y += disp[1];
     } else if (role === 'body') {
       if (bodyRig?.ArmL && Math.abs(armLA) > 1e-4) {
         const A = bodyRig.ArmL;

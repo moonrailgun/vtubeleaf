@@ -710,9 +710,9 @@ export class AvatarStage {
     this.layout();
   }
 
-  async compose(settings: Settings, models: ModelInfo[]) {
+  async compose(settings: Settings, models: ModelInfo[], force = false) {
     const generation = ++this.compositionGeneration;
-    await this.layers?.load(settings.composition, models);
+    await this.layers?.load(settings.composition, models, force);
     if (generation === this.compositionGeneration) this.display(settings);
   }
 
@@ -818,11 +818,14 @@ export class AvatarStage {
     const transform = new PIXI.Matrix(sx, 0, 0, sy, -box.x * sx, -box.y * sy);
     const layer = background ? undefined : this.layers?.background;
     const visible = layer?.visible;
+    const leafWireframe = this.leafModel?.wireframeVisible ?? false;
     try {
       if (layer) layer.visible = false;
+      if (leafWireframe) this.leafModel?.setWireframeVisible(false);
       renderer.render(this.app.stage, { renderTexture: target.stage, transform, clear: true });
     } finally {
       if (layer) layer.visible = visible!;
+      if (leafWireframe) this.leafModel?.setWireframeVisible(true);
     }
     if (resolution === 1 && !background) return target.texture;
     // ponytail: linear sampling at exactly half size is a 2x2 box filter; use a Lanczos
