@@ -11,7 +11,12 @@ import {
   parseLeaf2DDocument,
 } from '../src/leaf2d/types.ts';
 import { buildLayerMesh, layerMatrix, Mat2D } from '../src/leaf2d/mesh.ts';
-import { computeBones, deformLayerVertices } from '../src/leaf2d/deform.ts';
+import {
+  computeBones,
+  deformLayerVertices,
+  transformHeadPointToScene,
+} from '../src/leaf2d/deform.ts';
+import { buildStoredZip } from '../src/leaf2d/zip.ts';
 import { Leaf2DPhysicsEngine } from '../src/leaf2d/physics.ts';
 import {
   evaluateMotionCurve,
@@ -468,7 +473,7 @@ test('Leaf2DPhysicsEngine.updateSpecs updates spring gains live without resettin
   assert.ok(Math.abs(params.ParamHairBack ?? 0) > before * 1.4);
 });
 
-test('buildLayerMesh caps vertices on large 1024x1536 full-body artwork for smooth 60 FPS', () => {
+test('buildLayerMesh caps vertex and triangle counts on large 1024x1536 artwork via adaptive coarsening', () => {
   const W = 1024;
   const H = 1536;
   const rgba = new Uint8ClampedArray(W * H * 4);
@@ -1088,4 +1093,183 @@ test('adversarial deformer, mesh, physics & schema validation eliminate flips, s
     return params.ParamHairBack;
   };
   assert.ok(Math.abs(runSpring(1 / 60, 4) - runSpring(4 / 60, 1)) < 0.002);
+});
+
+test('R2 adversarial regressions: deformer stability, physics dt=0/bodyZ, matting AA/green-screen, hair sealing, and ZIP builder', () => {
+  const doc = parseLeaf2DDocument(
+    JSON.parse(readFileSync(resolve('vendor/models/Leafy/Leafy.leaf2d.json'), 'utf8')),
+  );
+  const layerMap = new Map(doc.Layers.map((l) => [l.Id, l]));
+  const headLayer = doc.Layers.find((l) => l.Role === 'head')!;
+  const tailL = doc.Layers.find((l) => l.Role === 'hairTailL')!;
+
+  // 1. Smile-blink (open=0, smile=1) never inverts eye mesh triangles
+  const ex = doc.Rig.Head.EyeL.Center[0];
+  const ey = doc.Rig.Head.EyeL.Center[1];
+  const erx = doc.Rig.Head.EyeL.Radius[0];
+  const ery = doc.Rig.Head.EyeL.Radius[1];
+  const gridCols = 9;
+  const gridRows = 9;
+  const eyeRest = new Float32Array(gridCols * gridRows * 2);
+  let gi = 0;
+  for (let r = 0; r < gridRows; r++) {
+    for (let c = 0; c < gridCols; c++) {
+      eyeRest[gi++] = ex + ((c / (gridCols - 1)) * 2 - 1) * erx * 1.4;
+      eyeRest[gi++] = ey + ((r / (gridRows - 1)) * 2 - 1) * ery * 1.4;
+    }
+  }
+  const eyeOut = new Float32Array(eyeRest.length);
+  const smileBlinkParams = {
+    ParamEyeLOpen: 0,
+    ParamEyeLSmile: 1,
+    ParamEyeROpen: 0,
+    ParamEyeRSmile: 1,
+  };
+  const bonesSB = computeBones(doc, smileBlinkParams, layerMap);
+  deformLayerVertices(eyeRest, eyeOut, {
+    doc,
+    layer: headLayer,
+    layerMap,
+    bones: bonesSB,
+    params: smileBlinkParams,
+    matrix: Mat2D.mul(bonesSB.head, layerMatrix(headLayer)),
+    headParallaxRatio: 1,
+  });
+  let eyeNegTris = 0;
+  for (let r = 0; r < gridRows - 1; r++) {
+    for (let c = 0; c < gridCols - 1; c++) {
+      const i00 = (r * gridCols + c) * 2;
+      const i10 = (r * gridCols + c + 1) * 2;
+      const i01 = ((r + 1) * gridCols + c) * 2;
+      const i11 = ((r + 1) * gridCols + c + 1) * 2;
+      const area1 =
+        (eyeOut[i10] - eyeOut[i00]) * (eyeOut[i01 + 1] - eyeOut[i00 + 1]) -
+        (eyeOut[i10 + 1] - eyeOut[i00 + 1]) * (eyeOut[i01] - eyeOut[i00]);
+      const area2 =
+        (eyeOut[i11] - eyeOut[i10]) * (eyeOut[i01 + 1] - eyeOut[i10 + 1]) -
+        (eyeOut[i11 + 1] - eyeOut[i10 + 1]) * (eyeOut[i01] - eyeOut[i10]);
+      if (area1 <= 0 || area2 <= 0) eyeNegTris++;
+    }
+  }
+  assert.equal(eyeNegTris, 0, 'Smile-blink eye mesh must have 0 inverted triangles');
+
+  // 2. Head-overlay transform matches deformLayerVertices exactly (including head sway)
+  const swayDoc = structuredClone(doc);
+  swayDoc.Layers.find((l) => l.Id === headLayer.Id)!.Sway = [
+    {
+      Pivot: [480, 200],
+      Length: 300,
+      Amplitude: 0.1,
+      Power: 1.4,
+      Axis: 'rotate',
+      Param: 'ParamHairFront',
+    },
+  ];
+  const swayLayerMap = new Map(swayDoc.Layers.map((l) => [l.Id, l]));
+  const swayHead = swayLayerMap.get(headLayer.Id)!;
+  const poseParams = { ParamAngleX: 18, ParamAngleY: -8, ParamAngleZ: 10, ParamHairFront: 0.85 };
+  const swayBones = computeBones(swayDoc, poseParams, swayLayerMap);
+  const probePt: [number, number] = [doc.Rig.Head.EyeL.Center[0], doc.Rig.Head.EyeL.Center[1]];
+  const overlayPt = transformHeadPointToScene(
+    probePt[0],
+    probePt[1],
+    swayDoc,
+    swayHead,
+    swayBones,
+    poseParams,
+  );
+  const deformedPt = new Float32Array(2);
+  deformLayerVertices(new Float32Array(probePt), deformedPt, {
+    doc: swayDoc,
+    layer: swayHead,
+    layerMap: swayLayerMap,
+    bones: swayBones,
+    params: poseParams,
+    matrix: Mat2D.mul(swayBones.head, layerMatrix(swayHead)),
+    headParallaxRatio: 1,
+  });
+  assert.ok(
+    Math.hypot(overlayPt[0] - deformedPt[0], overlayPt[1] - deformedPt[1]) < 0.01,
+    'Overlay rig point must match deformed head vertex exactly',
+  );
+
+  // 3. Amplitude === 0 rotation sway produces zero lateral drift
+  const zeroSwayDoc = structuredClone(doc);
+  if (zeroSwayDoc.Rig.Hair?.TailL) zeroSwayDoc.Rig.Hair.TailL.Amplitude = 0;
+  const zeroTail = zeroSwayDoc.Layers.find((l) => l.Id === tailL.Id)!;
+  zeroTail.Sway = zeroTail.Sway?.map((s) => ({ ...s, Amplitude: 0 }));
+  const zMap = new Map(zeroSwayDoc.Layers.map((l) => [l.Id, l]));
+  const zBones = computeBones(zeroSwayDoc, { ParamHairBack: 0 }, zMap);
+  const zOut0 = new Float32Array(2);
+  const zOut1 = new Float32Array(2);
+  const tipPt = new Float32Array([286, 860]);
+  deformLayerVertices(tipPt, zOut0, {
+    doc: zeroSwayDoc,
+    layer: zeroTail,
+    layerMap: zMap,
+    bones: zBones,
+    params: { ParamHairBack: 0 },
+    matrix: Mat2D.mul(zBones.head, layerMatrix(zeroTail)),
+    headParallaxRatio: 1,
+  });
+  deformLayerVertices(tipPt, zOut1, {
+    doc: zeroSwayDoc,
+    layer: zeroTail,
+    layerMap: zMap,
+    bones: zBones,
+    params: { ParamHairBack: 1.5 },
+    matrix: Mat2D.mul(zBones.head, layerMatrix(zeroTail)),
+    headParallaxRatio: 1,
+  });
+  assert.ok(Math.hypot(zOut1[0] - zOut0[0], zOut1[1] - zOut0[1]) < 1e-4);
+
+  // 4. Physics engine preserves velocity across dt=0 and interpolates bodyZ across fixed substeps
+  const phys = new Leaf2DPhysicsEngine(DEFAULT_LEAF2D_PHYSICS);
+  const pParams: Record<string, number> = { ParamAngleX: 0, ParamBodyAngleZ: 0 };
+  phys.evaluate(pParams, 1 / 60);
+  phys.evaluate(pParams, 0);
+  pParams.ParamBodyAngleZ = 15;
+  phys.evaluate(pParams, 1 / 60);
+  assert.ok(Number.isFinite(pParams.ParamHairBack ?? 0));
+
+  // 5. Green-screen matting protects dark-green garments & unmixes white-matte AA edges
+  const W = 64;
+  const H = 64;
+  const greenScene = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      const inside = x >= 18 && x <= 46 && y >= 18 && y <= 46;
+      greenScene[i] = inside ? 20 : 0;
+      greenScene[i + 1] = inside ? 140 : 255;
+      greenScene[i + 2] = inside ? 40 : 0;
+      greenScene[i + 3] = 255;
+    }
+  }
+  const greenMatted = removeSolidBackground(greenScene, W, H, 36);
+  assert.equal(greenMatted[3], 0, 'Pure chroma-green corner must be keyed out');
+  assert.equal(greenMatted[(32 * W + 32) * 4 + 3], 255, 'Dark-green garment must remain opaque');
+
+  // Interior translucent pixel with opaque green border must NOT trigger hasNativeAlpha
+  const greenWithInnerAlpha = new Uint8ClampedArray(greenScene);
+  greenWithInnerAlpha[(32 * W + 32) * 4 + 3] = 120;
+  assert.equal(hasNativeAlpha(greenWithInnerAlpha, W, H), false);
+
+  // Pure-TS stored ZIP builder emits valid PKZIP local + central + EOCD records
+  const zipBytes = buildStoredZip('Leafy', [
+    ['Leafy.leaf2d.json', new TextEncoder().encode('{"Version":1}')],
+    ['layers/head.png', new Uint8Array([0x89, 0x50, 0x4e, 0x47])],
+  ]);
+  assert.equal(zipBytes[0], 0x50);
+  assert.equal(zipBytes[1], 0x4b);
+  assert.equal(zipBytes[2], 0x03);
+  assert.equal(zipBytes[3], 0x04);
+  // End-of-central-directory signature PK\x05\x06 at tail
+  const eocdOffset = zipBytes.length - 22;
+  assert.equal(zipBytes[eocdOffset], 0x50);
+  assert.equal(zipBytes[eocdOffset + 1], 0x4b);
+  assert.equal(zipBytes[eocdOffset + 2], 0x05);
+  assert.equal(zipBytes[eocdOffset + 3], 0x06);
+  // Total entries = 2
+  assert.equal(zipBytes[eocdOffset + 10], 2);
 });

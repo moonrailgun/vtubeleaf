@@ -130,6 +130,13 @@ test('Leafy Leaf2D model renders smoothly in AvatarStage across expressions, 3D 
         },
       ];
 
+      const poseDiffs: number[] = [];
+      let prevPoseData: Uint8ClampedArray | null = null;
+      const sampleCanvas = document.createElement('canvas');
+      sampleCanvas.width = 480;
+      sampleCanvas.height = 640;
+      const sctx = sampleCanvas.getContext('2d', { willReadFrequently: true })!;
+
       for (let idx = 0; idx < poses.length; idx++) {
         const pose = poses[idx];
         stage.clearExpressions(0);
@@ -140,6 +147,26 @@ test('Leafy Leaf2D model renders smoothly in AvatarStage across expressions, 3D 
         stage.setWireframeVisible(!!pose.wireframe);
         const steps = pose.steps ?? 4;
         for (let s = 0; s < steps; s++) stage.draw(pose.values, 16);
+
+        sctx.clearRect(0, 0, 480, 640);
+        sctx.drawImage(stage.canvas, 0, 0, 480, 640);
+        const curData = sctx.getImageData(0, 0, 480, 640).data;
+        if (prevPoseData) {
+          let changed = 0;
+          for (let p = 0; p < curData.length; p += 16) {
+            if (
+              Math.abs(curData[p] - prevPoseData[p]) +
+                Math.abs(curData[p + 1] - prevPoseData[p + 1]) +
+                Math.abs(curData[p + 2] - prevPoseData[p + 2]) +
+                Math.abs(curData[p + 3] - prevPoseData[p + 3]) >
+              24
+            ) {
+              changed++;
+            }
+          }
+          poseDiffs.push(changed);
+        }
+        prevPoseData = curData;
 
         const col = idx % 3;
         const row = Math.floor(idx / 3);
@@ -164,6 +191,7 @@ test('Leafy Leaf2D model renders smoothly in AvatarStage across expressions, 3D 
         physicsCount: stage.physicsGroups.length,
         partCount: stage.leafParts.length,
         thumbOpaque,
+        poseDiffs,
         hasFrameAngleX: 'ParamAngleX' in stage.frame,
         hasPartHead: 'head' in stage.parts,
         gridDataUrl: grid.toDataURL('image/png'),
@@ -189,6 +217,10 @@ test('Leafy Leaf2D model renders smoothly in AvatarStage across expressions, 3D 
   expect(metrics.physicsCount).toBe(4);
   expect(metrics.partCount).toBe(5);
   expect(metrics.thumbOpaque).toBeGreaterThan(10000);
+  expect(metrics.poseDiffs.length).toBe(5);
+  for (const changed of metrics.poseDiffs) {
+    expect(changed).toBeGreaterThan(100);
+  }
   expect(metrics.hasFrameAngleX).toBe(true);
   expect(metrics.hasPartHead).toBe(true);
 
@@ -306,8 +338,13 @@ test('Live2D Model Studio delivers full 3-column creation, layer editing, rig ov
   await expect(page.locator('#studio-drive-mouse')).toBeVisible();
   await expect(page.locator('#studio-drive-tracking')).toBeVisible();
   await expect(page.locator('#studio-drive-manual')).toBeVisible();
-  const toolbarBox = await page.locator('#studio-viewport-toolbar').boundingBox();
-  expect(toolbarBox?.height ?? 999).toBeLessThanOrEqual(47);
+  const toolbarMetrics = await page.locator('#studio-viewport-toolbar').evaluate((el) => ({
+    height: el.getBoundingClientRect().height,
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+  expect(toolbarMetrics.height).toBeLessThanOrEqual(47);
+  expect(toolbarMetrics.scrollWidth).toBeLessThanOrEqual(toolbarMetrics.clientWidth);
   await page.locator('#studio-toggle-rig').click();
   await expect(page.locator('[data-rig-pin="eyeL"]')).toBeVisible();
   await expect(page.locator('[data-rig-pin="mouth"]')).toBeVisible();
@@ -469,9 +506,14 @@ test('Live2D Model Studio supports live face tracking mode with auto-start, live
   await page.locator('#edit-leaf2d-in-studio').click();
   await expect(page.locator('[data-studio-layer]')).toHaveCount(5, { timeout: 15000 });
 
-  // Verify single-row 46px toolbar aligned flush with left & right headers at 1280x800!
-  const tb1280 = await page.locator('#studio-viewport-toolbar').boundingBox();
-  expect(tb1280?.height ?? 999).toBeLessThanOrEqual(47);
+  // Verify single-row 46px toolbar with zero horizontal overflow at 1280x800!
+  const tb1280 = await page.locator('#studio-viewport-toolbar').evaluate((el) => ({
+    height: el.getBoundingClientRect().height,
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+  expect(tb1280.height).toBeLessThanOrEqual(47);
+  expect(tb1280.scrollWidth).toBeLessThanOrEqual(tb1280.clientWidth);
 
   // Switch to Face Tracking mode inside Live2D Studio -> should auto-start tracking!
   await page.locator('#studio-drive-tracking').click();
