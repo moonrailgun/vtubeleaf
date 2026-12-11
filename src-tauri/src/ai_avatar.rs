@@ -9,8 +9,9 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{Cursor, Write as _},
-    time::Duration,
+    io::{Read as _, Write as _},
+    net::{IpAddr, Ipv4Addr, ToSocketAddrs as _},
+    time::{Duration, Instant},
 };
 use tauri::{Manager, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -20,6 +21,212 @@ const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_REFERENCE_IMAGES: usize = 4;
 const MAX_PICKED_FILES: usize = 16;
+const MAX_EXTRACTED_IMAGES: usize = 6;
+const MAX_EXPORT_FILES: usize = 256;
+const MAX_EXPORT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EXPORT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OriginKey {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+fn origin_of(url: &reqwest::Url) -> Option<OriginKey> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some(OriginKey {
+        scheme: url.scheme().to_ascii_lowercase(),
+        host,
+        port,
+    })
+}
+
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    match url.host_str() {
+        Some(h) if h.eq_ignore_ascii_case("localhost") => true,
+        Some(h) => h
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    let is_reserved = o[0] >= 240;
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_broadcast()
+        && !ip.is_documentation()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_cgnat
+        && !is_benchmark
+        && !is_reserved
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(mapped);
+            }
+            let seg = v6.segments();
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_ula
+                && !is_link_local
+                && !is_doc
+        }
+    }
+}
+
+fn validate_asset_url(
+    url: &reqwest::Url,
+    allowed_local_origin: Option<&OriginKey>,
+    resolve_dns: bool,
+) -> Result<(), String> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(locale::text([
+            "Unsupported image URL",
+            "不支持的图片地址",
+            "サポートされていない画像 URL です",
+            "URL de imagen no compatible",
+            "URL d’image non prise en charge",
+        ])
+        .into());
+    }
+    if let Some(allowed) = allowed_local_origin {
+        if origin_of(url).as_ref() == Some(allowed) {
+            return Ok(());
+        }
+    }
+    if url.scheme() != "https" {
+        return Err(locale::text([
+            "Remote image URL must use https://",
+            "远程图片地址必须使用 https://",
+            "リモート画像 URL は https:// である必要があります",
+            "La URL de la imagen remota debe usar https://",
+            "L’URL de l’image distante doit utiliser https://",
+        ])
+        .into());
+    }
+    let Some(host) = url.host_str() else {
+        return Err(locale::text([
+            "Unsupported image URL",
+            "不支持的图片地址",
+            "サポートされていない画像 URL です",
+            "URL de imagen no compatible",
+            "URL d’image non prise en charge",
+        ])
+        .into());
+    };
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+    {
+        return Err(locale::text([
+            "Remote image URL cannot target a local network address",
+            "远程图片地址不能指向本机或内网地址",
+            "リモート画像 URL にローカルアドレスは指定できません",
+            "La URL de imagen remota no puede apuntar a una dirección local",
+            "L’URL d’image distante ne peut pas cibler une adresse locale",
+        ])
+        .into());
+    }
+    let trimmed_host = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = trimmed_host.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(locale::text([
+                "Remote image URL cannot target a private network address",
+                "远程图片地址不能指向内网地址",
+                "リモート画像 URL にプライベートアドレスは指定できません",
+                "La URL de imagen remota no puede apuntar a una red privada",
+                "L’URL d’image distante ne peut pas cibler un réseau privé",
+            ])
+            .into());
+        }
+        return Ok(());
+    }
+    if resolve_dns {
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addrs = (trimmed_host, port).to_socket_addrs().map_err(|_| {
+            locale::text([
+                "Could not resolve remote image host",
+                "无法解析远程图片域名",
+                "リモート画像のホストを解決できません",
+                "No se pudo resolver el host de la imagen remota",
+                "Impossible de résoudre l’hôte de l’image distante",
+            ])
+        })?;
+        let mut any = false;
+        for addr in addrs {
+            any = true;
+            if !is_public_ip(addr.ip()) {
+                return Err(locale::text([
+                    "Remote image URL cannot target a private network address",
+                    "远程图片地址不能指向内网地址",
+                    "リモート画像 URL にプライベートアドレスは指定できません",
+                    "La URL de imagen remota no puede apuntar a una red privada",
+                    "L’URL d’image distante ne peut pas cibler un réseau privé",
+                ])
+                .into());
+            }
+        }
+        if !any {
+            return Err(locale::text([
+                "Could not resolve remote image host",
+                "无法解析远程图片域名",
+                "リモート画像のホストを解決できません",
+                "No se pudo resolver el host de la imagen remota",
+                "Impossible de résoudre l’hôte de l’image distante",
+            ])
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn redact_secret(text: &str, api_key: &str, max_chars: usize) -> String {
+    let mut s = text.to_owned();
+    let trimmed_key = api_key.trim();
+    if trimmed_key.len() >= 4 {
+        s = s.replace(trimmed_key, "[REDACTED]");
+    }
+    // Redact common query-param secret patterns if echoed in upstream URLs.
+    for marker in ["key=", "api_key=", "token=", "authorization="] {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(pos) = rest.to_ascii_lowercase().find(marker) {
+            out.push_str(&rest[..pos + marker.len()]);
+            let after = &rest[pos + marker.len()..];
+            let end = after
+                .find(['&', ' ', '"', '\'', ')', ']'])
+                .unwrap_or(after.len());
+            out.push_str("[REDACTED]");
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        s = out;
+    }
+    s.chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(max_chars)
+        .collect()
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +278,7 @@ struct ResolvedEndpoint {
     model: String,
     protocol: ApiProtocol,
     is_local: bool,
+    origin: Option<OriginKey>,
 }
 
 #[derive(Default)]
@@ -111,13 +319,13 @@ fn validate_model_id(raw: &str, allow_empty: bool) -> Result<String, String> {
 }
 
 fn is_allowed_http_url(url: &str) -> bool {
-    url.starts_with("https://")
-        || url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://localhost")
-}
-
-fn is_local_http_url(url: &str) -> bool {
-    url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback_url(&parsed))
 }
 
 fn validate_endpoint(
@@ -127,8 +335,15 @@ fn validate_endpoint(
     has_references: bool,
 ) -> Result<ResolvedEndpoint, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
-    if !is_allowed_http_url(trimmed) || trimmed.len() > 512 || trimmed.chars().any(char::is_control)
-    {
+    let parsed = reqwest::Url::parse(trimmed).ok();
+    let valid_url = parsed.as_ref().is_some_and(|u| {
+        u.username().is_empty()
+            && u.password().is_none()
+            && u.query().is_none()
+            && u.fragment().is_none()
+            && (u.scheme() == "https" || (u.scheme() == "http" && is_loopback_url(u)))
+    });
+    if !valid_url || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
         return Err(locale::text([
             "API base URL must use https:// (or local http://localhost)",
             "API 地址必须使用 https://（或本机 http://localhost）",
@@ -138,8 +353,14 @@ fn validate_endpoint(
         ])
         .into());
     }
-    let is_local = is_local_http_url(trimmed);
-    let lower = trimmed.to_ascii_lowercase();
+    let parsed = parsed.unwrap();
+    let is_local = is_loopback_url(&parsed);
+    let origin = origin_of(&parsed);
+    let host_lower = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path_clean = parsed.path().trim_end_matches('/');
+    let path_lower = path_clean.to_ascii_lowercase();
+    let is_openrouter = host_lower == "openrouter.ai" || host_lower.ends_with(".openrouter.ai");
+    let is_google_api = host_lower == "googleapis.com" || host_lower.ends_with(".googleapis.com");
     let hint = protocol_hint.unwrap_or("auto").trim().to_ascii_lowercase();
 
     let protocol = match hint.as_str() {
@@ -147,12 +368,12 @@ fn validate_endpoint(
         "openai-chat" | "openai" | "chat" => ApiProtocol::OpenAiChat,
         "gemini" => ApiProtocol::Gemini,
         _ => {
-            if lower.ends_with("/chat/completions") || lower.contains("openrouter.ai") {
+            if path_lower.ends_with("/chat/completions") || is_openrouter {
                 ApiProtocol::OpenAiChat
-            } else if lower.ends_with("/images")
-                || lower.ends_with("/images/generations")
-                || lower.ends_with("/images/edits")
-                || (lower.ends_with("/v1") && !lower.contains("googleapis.com"))
+            } else if path_lower.ends_with("/images")
+                || path_lower.ends_with("/images/generations")
+                || path_lower.ends_with("/images/edits")
+                || (path_lower.ends_with("/v1") && !is_google_api)
             {
                 ApiProtocol::OpenAiImages
             } else {
@@ -161,45 +382,53 @@ fn validate_endpoint(
         }
     };
 
+    let build_url = |new_path: String| -> String {
+        let mut u = parsed.clone();
+        u.set_path(&new_path);
+        u.to_string()
+    };
+
     match protocol {
         ApiProtocol::OpenAiImages => {
             let clean_model = validate_model_id(model, true)?;
-            let stripped = if lower.ends_with("/images/generations") {
-                &trimmed[..trimmed.len() - "/generations".len()]
-            } else if lower.ends_with("/images/edits") {
-                &trimmed[..trimmed.len() - "/edits".len()]
+            let stripped = if path_lower.ends_with("/images/generations") {
+                &path_clean[..path_clean.len() - "/generations".len()]
+            } else if path_lower.ends_with("/images/edits") {
+                &path_clean[..path_clean.len() - "/edits".len()]
             } else {
-                trimmed
+                path_clean
             };
             let images_root = if stripped.to_ascii_lowercase().ends_with("/images") {
                 stripped.to_owned()
             } else {
                 format!("{stripped}/images")
             };
-            let url = if has_references {
+            let new_path = if has_references {
                 format!("{images_root}/edits")
             } else {
                 format!("{images_root}/generations")
             };
             Ok(ResolvedEndpoint {
-                url,
+                url: build_url(new_path),
                 model: clean_model,
                 protocol,
                 is_local,
+                origin,
             })
         }
         ApiProtocol::OpenAiChat => {
             let clean_model = validate_model_id(model, is_local)?;
-            let url = if lower.ends_with("/chat/completions") {
-                trimmed.to_owned()
+            let new_path = if path_lower.ends_with("/chat/completions") {
+                path_clean.to_owned()
             } else {
-                format!("{trimmed}/chat/completions")
+                format!("{path_clean}/chat/completions")
             };
             Ok(ResolvedEndpoint {
-                url,
+                url: build_url(new_path),
                 model: clean_model,
                 protocol,
                 is_local,
+                origin,
             })
         }
         ApiProtocol::Gemini => {
@@ -208,18 +437,19 @@ fn validate_endpoint(
                 .strip_prefix("models/")
                 .unwrap_or(&clean_model)
                 .to_owned();
-            let url = if lower.ends_with(":generatecontent") {
-                trimmed.to_owned()
-            } else if lower.ends_with("/models") {
-                format!("{trimmed}/{gemini_model}:generateContent")
+            let new_path = if path_lower.ends_with(":generatecontent") {
+                path_clean.to_owned()
+            } else if path_lower.ends_with("/models") {
+                format!("{path_clean}/{gemini_model}:generateContent")
             } else {
-                format!("{trimmed}/models/{gemini_model}:generateContent")
+                format!("{path_clean}/models/{gemini_model}:generateContent")
             };
             Ok(ResolvedEndpoint {
-                url,
+                url: build_url(new_path),
                 model: gemini_model,
                 protocol,
                 is_local,
+                origin,
             })
         }
     }
@@ -292,12 +522,30 @@ fn extract_inline_data(val: &Value) -> Option<GeneratedImagePart> {
     })
 }
 
+fn push_inline_image(part: GeneratedImagePart, out: &mut ExtractedParts) {
+    if out.images.len() >= MAX_EXTRACTED_IMAGES {
+        return;
+    }
+    let max_b64 = ((MAX_IMAGE_BYTES * 4) / 3) + 64;
+    if part.data_base64.is_empty() || part.data_base64.len() as u64 > max_b64 {
+        return;
+    }
+    if out
+        .images
+        .iter()
+        .any(|existing| existing.data_base64 == part.data_base64)
+    {
+        return;
+    }
+    out.images.push(part);
+}
+
 fn push_uri_or_url(uri: &str, out: &mut ExtractedParts) {
     let trimmed = uri
         .trim()
         .trim_matches(|c| matches!(c, '<' | '>' | '"' | '\'' | '`'));
     if let Some(part) = parse_data_uri(trimmed) {
-        out.images.push(part);
+        push_inline_image(part, out);
         return;
     }
     if is_allowed_http_url(trimmed)
@@ -321,7 +569,7 @@ fn push_part_object(part: &Value, out: &mut ExtractedParts) {
         .or_else(|| part.get("inline_data"))
         .and_then(extract_inline_data)
     {
-        out.images.push(inline);
+        push_inline_image(inline, out);
         return;
     }
     if let Some(b64) = part.get("b64_json").and_then(Value::as_str) {
@@ -333,10 +581,13 @@ fn push_part_object(part: &Value, out: &mut ExtractedParts) {
                 .and_then(Value::as_str)
                 .filter(|m| m.starts_with("image/"))
                 .unwrap_or_else(|| sniff_base64_mime(&cleaned));
-            out.images.push(GeneratedImagePart {
-                mime_type: mime.to_owned(),
-                data_base64: cleaned,
-            });
+            push_inline_image(
+                GeneratedImagePart {
+                    mime_type: mime.to_owned(),
+                    data_base64: cleaned,
+                },
+                out,
+            );
             return;
         }
     }
@@ -366,7 +617,7 @@ fn push_part_object(part: &Value, out: &mut ExtractedParts) {
             .and_then(Value::as_str)
         {
             if let Some(img) = parse_data_uri(data) {
-                out.images.push(img);
+                push_inline_image(img, out);
             } else if !data.trim().is_empty() {
                 let cleaned: String = data.chars().filter(|c| !c.is_whitespace()).collect();
                 let mime = part
@@ -375,10 +626,13 @@ fn push_part_object(part: &Value, out: &mut ExtractedParts) {
                     .and_then(Value::as_str)
                     .filter(|m| m.starts_with("image/"))
                     .unwrap_or_else(|| sniff_base64_mime(&cleaned));
-                out.images.push(GeneratedImagePart {
-                    mime_type: mime.to_owned(),
-                    data_base64: cleaned,
-                });
+                push_inline_image(
+                    GeneratedImagePart {
+                        mime_type: mime.to_owned(),
+                        data_base64: cleaned,
+                    },
+                    out,
+                );
             }
         }
     }
@@ -394,12 +648,13 @@ fn scan_text_for_images(s: &str, out: &mut ExtractedParts) {
             .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | ']'))
             .unwrap_or(tail.len());
         if let Some(img) = parse_data_uri(&tail[..end]) {
-            out.images.push(img);
+            push_inline_image(img, out);
             found_any = true;
         }
         rest = &tail[end..];
     }
     // 2. Markdown image links: ![alt](https://...) or ![alt](http://127.0.0.1...)
+    // Skip `data:` URIs here because step 1 already extracted them once.
     let mut md = s;
     while let Some(start) = md.find("![") {
         let after_bang = &md[start + 2..];
@@ -411,10 +666,12 @@ fn scan_text_for_images(s: &str, out: &mut ExtractedParts) {
             break;
         };
         let candidate = url_tail[..close_paren].trim();
-        let before_count = out.images.len() + out.remote_urls.len();
-        push_uri_or_url(candidate, out);
-        if out.images.len() + out.remote_urls.len() > before_count {
-            found_any = true;
+        if !candidate.starts_with("data:") {
+            let before_count = out.images.len() + out.remote_urls.len();
+            push_uri_or_url(candidate, out);
+            if out.images.len() + out.remote_urls.len() > before_count {
+                found_any = true;
+            }
         }
         md = &url_tail[close_paren + 1..];
     }
@@ -454,7 +711,7 @@ fn scan_text_for_images(s: &str, out: &mut ExtractedParts) {
     }
 }
 
-fn extract_openai_images_parts(body: &Value) -> ExtractedParts {
+fn extract_openai_images_only(body: &Value) -> ExtractedParts {
     let mut out = ExtractedParts::default();
     if let Some(arr) = body.get("data").and_then(Value::as_array) {
         for item in arr {
@@ -466,18 +723,10 @@ fn extract_openai_images_parts(body: &Value) -> ExtractedParts {
             push_part_object(item, &mut out);
         }
     }
-    if out.images.is_empty() && out.remote_urls.is_empty() {
-        if body.get("choices").is_some() {
-            return extract_openai_parts(body);
-        }
-        if body.get("candidates").is_some() {
-            return extract_gemini_parts(body);
-        }
-    }
     out
 }
 
-fn extract_openai_parts(body: &Value) -> ExtractedParts {
+fn extract_openai_chat_only(body: &Value) -> ExtractedParts {
     let mut out = ExtractedParts::default();
     if let Some(choices) = body.get("choices").and_then(Value::as_array) {
         for choice in choices {
@@ -510,10 +759,52 @@ fn extract_openai_parts(body: &Value) -> ExtractedParts {
             }
         }
     }
-    if out.images.is_empty() && out.remote_urls.is_empty() && body.get("data").is_some() {
-        return extract_openai_images_parts(body);
-    }
     out
+}
+
+fn extract_parts_for_protocol(protocol: ApiProtocol, body: &Value) -> ExtractedParts {
+    let order = match protocol {
+        ApiProtocol::Gemini => [
+            ApiProtocol::Gemini,
+            ApiProtocol::OpenAiImages,
+            ApiProtocol::OpenAiChat,
+        ],
+        ApiProtocol::OpenAiChat => [
+            ApiProtocol::OpenAiChat,
+            ApiProtocol::OpenAiImages,
+            ApiProtocol::Gemini,
+        ],
+        ApiProtocol::OpenAiImages => [
+            ApiProtocol::OpenAiImages,
+            ApiProtocol::OpenAiChat,
+            ApiProtocol::Gemini,
+        ],
+    };
+    let mut fallback = ExtractedParts::default();
+    for (idx, kind) in order.into_iter().enumerate() {
+        let part = match kind {
+            ApiProtocol::Gemini => extract_gemini_parts(body),
+            ApiProtocol::OpenAiChat => extract_openai_chat_only(body),
+            ApiProtocol::OpenAiImages => extract_openai_images_only(body),
+        };
+        if !part.images.is_empty() || !part.remote_urls.is_empty() {
+            return part;
+        }
+        if idx == 0 || (fallback.texts.is_empty() && !part.texts.is_empty()) {
+            fallback = part;
+        }
+    }
+    fallback
+}
+
+#[cfg(test)]
+fn extract_openai_images_parts(body: &Value) -> ExtractedParts {
+    extract_parts_for_protocol(ApiProtocol::OpenAiImages, body)
+}
+
+#[cfg(test)]
+fn extract_openai_parts(body: &Value) -> ExtractedParts {
+    extract_parts_for_protocol(ApiProtocol::OpenAiChat, body)
 }
 
 fn build_openai_payload(model: &str, prompt: &str, references: &[ReferenceImageInput]) -> Value {
@@ -557,7 +848,7 @@ enum ImagesFieldFormat {
     Multipart,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct OpenAiImagesOptions {
     response_format: Option<&'static str>,
     include_size: bool,
@@ -622,6 +913,9 @@ fn next_openai_images_retry(
     err_msg: &str,
     has_references: bool,
 ) -> Option<OpenAiImagesOptions> {
+    if !matches!(status, 400 | 415 | 422) {
+        return None;
+    }
     let lower = err_msg.to_ascii_lowercase();
     let mut next = current;
     let json_only_proxy = lower.contains("json body only") || lower.contains("send json");
@@ -656,7 +950,16 @@ fn next_openai_images_retry(
             next.include_size = false;
             return Some(next);
         }
-        if has_references {
+        let schema_hint = lower.contains("image")
+            || lower.contains("multipart")
+            || lower.contains("form")
+            || lower.contains("schema")
+            || lower.contains("parameter")
+            || lower.contains("field")
+            || lower.contains("invalid")
+            || lower.contains("expected")
+            || lower.contains("unsupported");
+        if has_references && schema_hint {
             match current.images_format {
                 ImagesFieldFormat::ObjectImageUrl => {
                     next.images_format = ImagesFieldFormat::StringArray;
@@ -824,13 +1127,57 @@ fn build_gemini_payload(
     })
 }
 
+async fn read_response_bytes_capped(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+    err_too_large: &str,
+    err_read: &str,
+) -> Result<Vec<u8>, String> {
+    if response.content_length().is_some_and(|len| len > max_bytes) {
+        return Err(err_too_large.to_owned());
+    }
+    let initial = response
+        .content_length()
+        .map(|len| (len as usize).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial);
+    while let Some(chunk) = response.chunk().await.map_err(|_| err_read.to_owned())? {
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(err_too_large.to_owned());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn response_too_large_msg() -> &'static str {
+    locale::text([
+        "AI response exceeds maximum size",
+        "AI 响应体积超过上限",
+        "AI の応答が上限サイズを超えています",
+        "La respuesta de la IA supera el tamaño máximo",
+        "La réponse de l’IA dépasse la taille maximale",
+    ])
+}
+
+fn response_read_failed_msg() -> &'static str {
+    locale::text([
+        "Could not read the AI response",
+        "无法读取 AI 接口返回内容",
+        "AI の応答を読み込めませんでした",
+        "No se pudo leer la respuesta de la IA",
+        "Impossible de lire la réponse de l’IA",
+    ])
+}
+
 async fn send_ai_request(
     client: &reqwest::Client,
     endpoint: &ResolvedEndpoint,
     api_key: &str,
     payload: &Value,
+    timeout: Duration,
 ) -> Result<(reqwest::StatusCode, Value), String> {
-    let mut req = client.post(&endpoint.url);
+    let mut req = client.post(&endpoint.url).timeout(timeout);
     if !api_key.is_empty() {
         req = match endpoint.protocol {
             ApiProtocol::Gemini => req.header("x-goog-api-key", api_key),
@@ -849,28 +1196,17 @@ async fn send_ai_request(
                 "Error en la solicitud de IA: ",
                 "Échec de la requête IA : ",
             ]),
-            error.without_url()
+            redact_secret(&error.without_url().to_string(), api_key, 200)
         )
     })?;
     let status = response.status();
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_RESPONSE_BYTES)
-    {
-        return Err("AI response exceeds maximum size".into());
-    }
-    let bytes = response.bytes().await.map_err(|_| {
-        locale::text([
-            "Could not read the AI response",
-            "无法读取 AI 接口返回内容",
-            "AI の応答を読み込めませんでした",
-            "No se pudo leer la respuesta de la IA",
-            "Impossible de lire la réponse de l’IA",
-        ])
-    })?;
-    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-        return Err("AI response exceeds maximum size".into());
-    }
+    let bytes = read_response_bytes_capped(
+        response,
+        MAX_RESPONSE_BYTES,
+        response_too_large_msg(),
+        response_read_failed_msg(),
+    )
+    .await?;
     let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
         json!({
             "error": {
@@ -887,9 +1223,11 @@ async fn send_raw_multipart_request(
     api_key: &str,
     content_type: &str,
     raw_body: Vec<u8>,
+    timeout: Duration,
 ) -> Result<(reqwest::StatusCode, Value), String> {
     let mut req = client
         .post(&endpoint.url)
+        .timeout(timeout)
         .header("Content-Type", content_type);
     if !api_key.is_empty() {
         req = req.header("Authorization", format!("Bearer {api_key}"));
@@ -904,28 +1242,17 @@ async fn send_raw_multipart_request(
                 "Error en la solicitud de IA: ",
                 "Échec de la requête IA : ",
             ]),
-            error.without_url()
+            redact_secret(&error.without_url().to_string(), api_key, 200)
         )
     })?;
     let status = response.status();
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_RESPONSE_BYTES)
-    {
-        return Err("AI response exceeds maximum size".into());
-    }
-    let bytes = response.bytes().await.map_err(|_| {
-        locale::text([
-            "Could not read the AI response",
-            "无法读取 AI 接口返回内容",
-            "AI の応答を読み込めませんでした",
-            "No se pudo leer la respuesta de la IA",
-            "Impossible de lire la réponse de l’IA",
-        ])
-    })?;
-    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-        return Err("AI response exceeds maximum size".into());
-    }
+    let bytes = read_response_bytes_capped(
+        response,
+        MAX_RESPONSE_BYTES,
+        response_too_large_msg(),
+        response_read_failed_msg(),
+    )
+    .await?;
     let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
         json!({
             "error": {
@@ -939,62 +1266,107 @@ async fn send_raw_multipart_request(
 async fn fetch_remote_image_part(
     client: &reqwest::Client,
     url: &str,
+    allowed_local_origin: Option<&OriginKey>,
+    timeout: Duration,
 ) -> Result<GeneratedImagePart, String> {
-    if !is_allowed_http_url(url) || url.len() > 8192 || url.chars().any(char::is_control) {
-        return Err("Unsupported image URL".into());
+    if url.len() > 8192 || url.chars().any(char::is_control) {
+        return Err(locale::text([
+            "Unsupported image URL",
+            "不支持的图片地址",
+            "サポートされていない画像 URL です",
+            "URL de imagen no compatible",
+            "URL d’image non prise en charge",
+        ])
+        .into());
     }
+    let parsed = reqwest::Url::parse(url).map_err(|_| {
+        locale::text([
+            "Unsupported image URL",
+            "不支持的图片地址",
+            "サポートされていない画像 URL です",
+            "URL de imagen no compatible",
+            "URL d’image non prise en charge",
+        ])
+    })?;
+    validate_asset_url(&parsed, allowed_local_origin, true)?;
     let response = client
-        .get(url)
-        .timeout(Duration::from_secs(45))
+        .get(parsed)
+        .timeout(timeout)
         .send()
         .await
-        .map_err(|e| format!("Image URL fetch failed: {}", e.without_url()))?;
+        .map_err(|e| {
+            format!(
+                "{}{}",
+                locale::text([
+                    "Image download failed: ",
+                    "图片下载失败：",
+                    "画像のダウンロードに失敗しました：",
+                    "Error al descargar la imagen: ",
+                    "Échec du téléchargement de l’image : ",
+                ]),
+                redact_secret(&e.without_url().to_string(), "", 160)
+            )
+        })?;
     if !response.status().is_success() {
-        return Err(format!("Image URL HTTP {}", response.status().as_u16()));
+        return Err(format!("HTTP {}", response.status().as_u16()));
     }
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_IMAGE_BYTES)
-    {
-        return Err("Remote image exceeds 32 MB".into());
+    let bytes = read_response_bytes_capped(
+        response,
+        MAX_IMAGE_BYTES,
+        locale::text([
+            "Remote image exceeds 32 MB",
+            "远程图片超过 32 MB",
+            "リモート画像が 32 MB を超えています",
+            "La imagen remota supera los 32 MB",
+            "L’image distante dépasse 32 Mo",
+        ]),
+        locale::text([
+            "Could not read remote image bytes",
+            "无法读取远程图片内容",
+            "リモート画像を読み込めませんでした",
+            "No se pudo leer la imagen remota",
+            "Impossible de lire l’image distante",
+        ]),
+    )
+    .await?;
+    if bytes.is_empty() {
+        return Err(locale::text([
+            "Remote image is empty",
+            "远程图片为空",
+            "リモート画像が空です",
+            "La imagen remota está vacía",
+            "L’image distante est vide",
+        ])
+        .into());
     }
-    let header_mime = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(';').next())
-        .map(str::trim)
-        .filter(|m| m.starts_with("image/"))
-        .map(str::to_owned);
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| "Could not read remote image bytes".to_owned())?;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
-        return Err("Remote image size invalid".into());
-    }
-    let mime_type = sniff_image_mime(&bytes)
-        .map(str::to_owned)
-        .or(header_mime)
-        .ok_or_else(|| "Remote URL did not return an image".to_owned())?;
+    let mime_type = sniff_image_mime(&bytes).map(str::to_owned).ok_or_else(|| {
+        locale::text([
+            "Remote URL did not return a valid image",
+            "远程地址未返回有效图片",
+            "リモート URL から有効な画像が返されませんでした",
+            "La URL remota no devolvió una imagen válida",
+            "L’URL distante n’a pas renvoyé d’image valide",
+        ])
+        .to_owned()
+    })?;
     Ok(GeneratedImagePart {
         mime_type,
         data_base64: BASE64.encode(&bytes),
     })
 }
 
-fn summarize_no_image_body(body: &Value, text: &str) -> String {
-    let clean_text: String = text
-        .chars()
-        .filter(|c| !c.is_control() || *c == ' ')
-        .take(180)
-        .collect();
+fn summarize_no_image_body(body: &Value, text: &str, api_key: &str) -> String {
+    let clean_text = redact_secret(text, api_key, 180);
     if !clean_text.trim().is_empty() {
         return format!(" ({})", clean_text.trim());
     }
     let mut hints = Vec::new();
     if let Some(obj) = body.as_object() {
-        let top_keys: Vec<&str> = obj.keys().take(8).map(String::as_str).collect();
+        let top_keys: Vec<String> = obj
+            .keys()
+            .take(8)
+            .map(|k| redact_secret(k, api_key, 32))
+            .collect();
         if !top_keys.is_empty() {
             hints.push(format!("keys=[{}]", top_keys.join(",")));
         }
@@ -1003,7 +1375,11 @@ fn summarize_no_image_body(body: &Value, text: &str) -> String {
         .pointer("/choices/0/message")
         .and_then(Value::as_object)
     {
-        let msg_keys: Vec<&str> = msg.keys().take(8).map(String::as_str).collect();
+        let msg_keys: Vec<String> = msg
+            .keys()
+            .take(8)
+            .map(|k| redact_secret(k, api_key, 32))
+            .collect();
         if !msg_keys.is_empty() {
             hints.push(format!("message=[{}]", msg_keys.join(",")));
         }
@@ -1023,15 +1399,56 @@ fn summarize_no_image_body(body: &Value, text: &str) -> String {
         .or_else(|| body.pointer("/candidates/0/finishReason"))
         .and_then(Value::as_str)
     {
-        hints.push(format!("finish={reason}"));
+        hints.push(format!("finish={}", redact_secret(reason, api_key, 40)));
     }
     if hints.is_empty() {
         String::new()
     } else {
-        format!(" [{}]", hints.join("; "))
+        format!(" [{}]", redact_secret(&hints.join("; "), api_key, 220))
     }
 }
 
+fn validate_inline_images(images: Vec<GeneratedImagePart>) -> Vec<GeneratedImagePart> {
+    let mut valid = Vec::with_capacity(images.len().min(MAX_EXTRACTED_IMAGES));
+    let mut total_bytes: u64 = 0;
+    for part in images {
+        if valid.len() >= MAX_EXTRACTED_IMAGES {
+            break;
+        }
+        let Ok(raw) = BASE64.decode(part.data_base64.as_bytes()) else {
+            continue;
+        };
+        let size = raw.len() as u64;
+        if size == 0
+            || size > MAX_IMAGE_BYTES
+            || total_bytes.saturating_add(size) > MAX_RESPONSE_BYTES
+        {
+            continue;
+        }
+        let Some(mime) = sniff_image_mime(&raw) else {
+            continue;
+        };
+        total_bytes += size;
+        valid.push(GeneratedImagePart {
+            mime_type: mime.to_owned(),
+            data_base64: part.data_base64,
+        });
+    }
+    valid
+}
+
+struct AiImageRequest {
+    base_url: String,
+    api_key: String,
+    model: String,
+    prompt: String,
+    reference_images: Vec<ReferenceImageInput>,
+    output_layers: bool,
+    aspect_ratio: Option<String>,
+    protocol: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn ai_generate_image(
     window: WebviewWindow,
@@ -1045,7 +1462,7 @@ pub async fn ai_generate_image(
     protocol: Option<String>,
 ) -> Result<AiImageResponse, String> {
     require_main(&window)?;
-    execute_ai_image_request(
+    execute_ai_image_request(AiImageRequest {
         base_url,
         api_key,
         model,
@@ -1054,20 +1471,21 @@ pub async fn ai_generate_image(
         output_layers,
         aspect_ratio,
         protocol,
-    )
+    })
     .await
 }
 
-async fn execute_ai_image_request(
-    base_url: String,
-    api_key: String,
-    model: String,
-    prompt: String,
-    reference_images: Vec<ReferenceImageInput>,
-    output_layers: bool,
-    aspect_ratio: Option<String>,
-    protocol: Option<String>,
-) -> Result<AiImageResponse, String> {
+async fn execute_ai_image_request(req: AiImageRequest) -> Result<AiImageResponse, String> {
+    let AiImageRequest {
+        base_url,
+        api_key,
+        model,
+        prompt,
+        reference_images,
+        output_layers,
+        aspect_ratio,
+        protocol,
+    } = req;
     if prompt.trim().is_empty() || prompt.len() > 8000 {
         return Err(locale::text([
             "Prompt must be between 1 and 8000 characters",
@@ -1102,17 +1520,53 @@ async fn execute_ai_image_request(
     let aspect = aspect_ratio.unwrap_or_else(|| "3:4".into());
 
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let allow_local_redirect = endpoint.is_local;
-    let client = reqwest::Client::builder()
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let remaining_timeout = |cap_secs: u64| -> Result<Duration, String> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(locale::text([
+                "AI request timed out",
+                "AI 请求超时",
+                "AI リクエストがタイムアウトしました",
+                "La solicitud de IA agotó el tiempo de espera",
+                "La requête IA a expiré",
+            ])
+            .into());
+        }
+        Ok(left.min(Duration::from_secs(cap_secs)))
+    };
+
+    // Authenticated provider client never follows redirects so credentials (including custom
+    // headers like x-goog-api-key) and reference artwork cannot leak to another origin.
+    let api_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| {
+            locale::text([
+                "Could not initialize HTTP client",
+                "无法初始化网络客户端",
+                "HTTP クライアントを初期化できません",
+                "No se pudo inicializar el cliente HTTP",
+                "Impossible d’initialiser le client HTTP",
+            ])
+        })?;
+
+    // Separate credential-free client for generated image downloads; enforces strict public-IP
+    // checks on every redirect hop (allowing local HTTP only for the exact configured gateway origin).
+    let allowed_local_origin = if endpoint.is_local {
+        endpoint.origin.clone()
+    } else {
+        None
+    };
+    let redirect_local_origin = allowed_local_origin.clone();
+    let asset_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(45))
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 5 {
                 return attempt.stop();
             }
-            let next = attempt.url().as_str();
-            let allowed =
-                next.starts_with("https://") || (allow_local_redirect && is_local_http_url(next));
-            if allowed {
+            if validate_asset_url(attempt.url(), redirect_local_origin.as_ref(), true).is_ok() {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -1147,14 +1601,27 @@ async fn execute_ai_image_request(
             images_opts,
         ),
     };
-    let (mut status, mut body) =
-        send_ai_request(&client, &active_endpoint, &api_key, &payload).await?;
+    let (mut status, mut body) = send_ai_request(
+        &api_client,
+        &active_endpoint,
+        &api_key,
+        &payload,
+        remaining_timeout(120)?,
+    )
+    .await?;
 
     // Older Gemini image models reject `outputLayers`; fall back cleanly once when HTTP 400 occurs.
     if used_native_layers && status.as_u16() == 400 {
         used_native_layers = false;
         let fallback = build_gemini_payload(&prompt, &reference_images, &aspect, false);
-        let retry = send_ai_request(&client, &active_endpoint, &api_key, &fallback).await?;
+        let retry = send_ai_request(
+            &api_client,
+            &active_endpoint,
+            &api_key,
+            &fallback,
+            remaining_timeout(120)?,
+        )
+        .await?;
         status = retry.0;
         body = retry.1;
     }
@@ -1162,6 +1629,7 @@ async fn execute_ai_image_request(
     // For OpenAI Images (/generations and /edits), adapt seamlessly across gateways that require
     // `response_format: "url"`, OpenAI gpt-image-* JSON schemas, and classic multipart endpoints.
     if active_endpoint.protocol == ApiProtocol::OpenAiImages {
+        let mut tried = vec![images_opts];
         for _ in 0..4 {
             if status.is_success() {
                 break;
@@ -1179,6 +1647,10 @@ async fn execute_ai_image_request(
             ) else {
                 break;
             };
+            if tried.contains(&next_opts) {
+                break;
+            }
+            tried.push(next_opts);
             images_opts = next_opts;
             let retry = if images_opts.images_format == ImagesFieldFormat::Multipart {
                 let (ct, raw) = build_openai_images_multipart(
@@ -1188,7 +1660,15 @@ async fn execute_ai_image_request(
                     &aspect,
                     images_opts,
                 )?;
-                send_raw_multipart_request(&client, &active_endpoint, &api_key, &ct, raw).await?
+                send_raw_multipart_request(
+                    &api_client,
+                    &active_endpoint,
+                    &api_key,
+                    &ct,
+                    raw,
+                    remaining_timeout(120)?,
+                )
+                .await?
             } else {
                 let alt = build_openai_images_payload(
                     &active_endpoint.model,
@@ -1197,7 +1677,14 @@ async fn execute_ai_image_request(
                     &aspect,
                     images_opts,
                 );
-                send_ai_request(&client, &active_endpoint, &api_key, &alt).await?
+                send_ai_request(
+                    &api_client,
+                    &active_endpoint,
+                    &api_key,
+                    &alt,
+                    remaining_timeout(120)?,
+                )
+                .await?
             };
             status = retry.0;
             body = retry.1;
@@ -1210,26 +1697,33 @@ async fn execute_ai_image_request(
             .or_else(|| body.get("message"))
             .and_then(Value::as_str)
             .unwrap_or("Unknown API error");
-        let safe_message: String = message
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(300)
-            .collect();
+        let safe_message = redact_secret(message, &api_key, 300);
         return Err(format!("HTTP {}: {safe_message}", status.as_u16()));
     }
 
-    let mut extracted = match active_endpoint.protocol {
-        ApiProtocol::Gemini => extract_gemini_parts(&body),
-        ApiProtocol::OpenAiChat => extract_openai_parts(&body),
-        ApiProtocol::OpenAiImages => extract_openai_images_parts(&body),
-    };
+    let mut extracted = extract_parts_for_protocol(active_endpoint.protocol, &body);
+    extracted.images = validate_inline_images(extracted.images);
 
     let mut fetch_errors = Vec::new();
-    for url in extracted.remote_urls.into_iter().take(6) {
-        if extracted.images.len() >= 6 {
+    for url in extracted.remote_urls.into_iter().take(MAX_EXTRACTED_IMAGES) {
+        if extracted.images.len() >= MAX_EXTRACTED_IMAGES {
             break;
         }
-        match fetch_remote_image_part(&client, &url).await {
+        let step_timeout = match remaining_timeout(45) {
+            Ok(t) => t,
+            Err(err) => {
+                fetch_errors.push(err);
+                break;
+            }
+        };
+        match fetch_remote_image_part(
+            &asset_client,
+            &url,
+            allowed_local_origin.as_ref(),
+            step_timeout,
+        )
+        .await
+        {
             Ok(part) => extracted.images.push(part),
             Err(err) => fetch_errors.push(err),
         }
@@ -1238,9 +1732,9 @@ async fn execute_ai_image_request(
     let text = extracted.texts.join("\n");
     if extracted.images.is_empty() {
         let detail = if !fetch_errors.is_empty() {
-            format!(" ({})", fetch_errors[0])
+            format!(" ({})", redact_secret(&fetch_errors[0], &api_key, 200))
         } else {
-            summarize_no_image_body(&body, &text)
+            summarize_no_image_body(&body, &text, &api_key)
         };
         return Err(format!(
             "{}{detail}",
@@ -1311,10 +1805,81 @@ pub async fn update_leaf2d_model(
     })?
 }
 
+fn check_file_and_ancestor_paths<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    let mut files = BTreeSet::new();
+    let mut dirs = BTreeSet::new();
+    for resource in paths {
+        validate_leaf2d_resource_path(resource)?;
+        let lower = resource.to_lowercase();
+        if !files.insert(lower.clone()) || dirs.contains(&lower) {
+            return Err(locale::text([
+                "Duplicate or conflicting file path in model package",
+                "模型包中包含重复或冲突的文件路径",
+                "モデルパッケージに重複または競合するファイルパスがあります",
+                "Ruta de archivo duplicada o en conflicto en el paquete del modelo",
+                "Chemin de fichier en double ou en conflit dans le pack du modèle",
+            ])
+            .into());
+        }
+        let mut cursor = lower.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if files.contains(parent) {
+                return Err(locale::text([
+                    "Duplicate or conflicting file path in model package",
+                    "模型包中包含重复或冲突的文件路径",
+                    "モデルパッケージに重複または競合するファイルパスがあります",
+                    "Ruta de archivo duplicada o en conflicto en el paquete del modelo",
+                    "Chemin de fichier en double ou en conflit dans le pack du modèle",
+                ])
+                .into());
+            }
+            dirs.insert(parent.to_owned());
+            cursor = parent;
+        }
+    }
+    Ok(())
+}
+
+fn preflight_generated_files(files: &[GeneratedFileInput]) -> Result<(), String> {
+    if files.is_empty() || files.len() > MAX_EXPORT_FILES {
+        return Err(locale::text([
+            "Invalid number of model files for export",
+            "待导出的模型文件数量无效",
+            "エクスポートするモデルファイル数が無効です",
+            "Número de archivos de modelo no válido para exportar",
+            "Nombre de fichiers de modèle invalide pour l’exportation",
+        ])
+        .into());
+    }
+    check_file_and_ancestor_paths(files.iter().map(|f| f.path.as_str()))?;
+    let mut est_total: u64 = 0;
+    for item in files {
+        let est_size = ((item.data_base64.len() as u64) * 3) / 4;
+        if est_size > MAX_EXPORT_FILE_BYTES
+            || est_total.saturating_add(est_size) > MAX_EXPORT_TOTAL_BYTES
+        {
+            return Err(locale::text([
+                "Model package is too large to export",
+                "模型包体积过大，无法导出",
+                "モデルパッケージが大きすぎるためエクスポートできません",
+                "El paquete del modelo es demasiado grande para exportarlo",
+                "Le pack du modèle est trop volumineux pour être exporté",
+            ])
+            .into());
+        }
+        est_total += est_size;
+    }
+    Ok(())
+}
+
 fn decode_generated_files(
     files: Vec<GeneratedFileInput>,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
+    preflight_generated_files(&files)?;
     let mut decoded = Vec::with_capacity(files.len());
+    let mut total: u64 = 0;
     for item in files {
         let bytes = BASE64.decode(item.data_base64.as_bytes()).map_err(|_| {
             locale::text([
@@ -1325,6 +1890,18 @@ fn decode_generated_files(
                 "Encodage invalide du fichier du modèle généré",
             ])
         })?;
+        let size = bytes.len() as u64;
+        if size > MAX_EXPORT_FILE_BYTES || total.saturating_add(size) > MAX_EXPORT_TOTAL_BYTES {
+            return Err(locale::text([
+                "Model package is too large to export",
+                "模型包体积过大，无法导出",
+                "モデルパッケージが大きすぎるためエクスポートできません",
+                "El paquete del modelo es demasiado grande para exportarlo",
+                "Le pack du modèle est trop volumineux pour être exporté",
+            ])
+            .into());
+        }
+        total += size;
         decoded.push((item.path, bytes));
     }
     Ok(decoded)
@@ -1349,11 +1926,12 @@ fn sanitize_zip_slug(name: &str) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn build_leaf2d_zip_bytes(
     root_folder: &str,
     files: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>, String> {
-    if files.is_empty() || files.len() > 256 {
+    if files.is_empty() || files.len() > MAX_EXPORT_FILES {
         return Err(locale::text([
             "Invalid number of model files for export",
             "待导出的模型文件数量无效",
@@ -1363,27 +1941,16 @@ pub fn build_leaf2d_zip_bytes(
         ])
         .into());
     }
+    check_file_and_ancestor_paths(files.iter().map(|(r, _)| r.as_str()))?;
     let slug = sanitize_zip_slug(root_folder);
-    let mut seen = BTreeSet::new();
     let mut total: u64 = 0;
-    let mut cursor = Cursor::new(Vec::<u8>::new());
+    let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
     {
         let mut writer = ZipWriter::new(&mut cursor);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for (resource, bytes) in files {
-            validate_leaf2d_resource_path(resource)?;
-            if !seen.insert(resource.to_lowercase()) {
-                return Err(locale::text([
-                    "Duplicate file path in model export",
-                    "导出模型包含重复路径",
-                    "エクスポートするモデルに重複したパスがあります",
-                    "Ruta de archivo duplicada en la exportación del modelo",
-                    "Chemin de fichier en double lors de l’exportation du modèle",
-                ])
-                .into());
-            }
             let size = bytes.len() as u64;
-            if size > 64 * 1024 * 1024 || total.saturating_add(size) > 256 * 1024 * 1024 {
+            if size > MAX_EXPORT_FILE_BYTES || total.saturating_add(size) > MAX_EXPORT_TOTAL_BYTES {
                 return Err(locale::text([
                     "Model package is too large to export",
                     "模型包体积过大，无法导出",
@@ -1463,9 +2030,9 @@ pub async fn export_leaf2d_zip(
 ) -> Result<bool, String> {
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let decoded = decode_generated_files(files)?;
+        preflight_generated_files(&files)?;
         let slug = sanitize_zip_slug(&name);
-        let zip_bytes = build_leaf2d_zip_bytes(&slug, &decoded)?;
+        // Choose destination first so canceling incurs zero decoding/compression work.
         let Some(selected) = app
             .dialog()
             .file()
@@ -1509,15 +2076,65 @@ pub async fn export_leaf2d_zip(
                 "Impossible de créer le fichier d’exportation",
             ])
         })?;
-        staging.write_all(&zip_bytes).map_err(|_| {
-            locale::text([
-                "Could not write export file",
-                "无法写入导出文件",
-                "エクスポートファイルに書き込めません",
-                "No se pudo escribir el archivo de exportación",
-                "Impossible d’écrire le fichier d’exportation",
-            ])
-        })?;
+        {
+            let mut writer = ZipWriter::new(staging.as_file_mut());
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let mut total: u64 = 0;
+            for item in files {
+                let bytes = BASE64.decode(item.data_base64.as_bytes()).map_err(|_| {
+                    locale::text([
+                        "Invalid generated model file encoding",
+                        "生成模型资源编码无效",
+                        "生成されたモデルファイルのエンコードが無効です",
+                        "Codificación no válida del archivo del modelo generado",
+                        "Encodage invalide du fichier du modèle généré",
+                    ])
+                })?;
+                let size = bytes.len() as u64;
+                if size > MAX_EXPORT_FILE_BYTES
+                    || total.saturating_add(size) > MAX_EXPORT_TOTAL_BYTES
+                {
+                    return Err(locale::text([
+                        "Model package is too large to export",
+                        "模型包体积过大，无法导出",
+                        "モデルパッケージが大きすぎるためエクスポートできません",
+                        "El paquete del modelo es demasiado grande para exportarlo",
+                        "Le pack du modèle est trop volumineux pour être exporté",
+                    ])
+                    .into());
+                }
+                total += size;
+                let entry_name = format!("{slug}/{}", item.path);
+                writer.start_file(entry_name, options).map_err(|_| {
+                    locale::text([
+                        "Could not create ZIP archive entry",
+                        "无法写入 ZIP 压缩包条目",
+                        "ZIP アーカイブ項目を作成できません",
+                        "No se pudo crear la entrada del archivo ZIP",
+                        "Impossible de créer l’entrée de l’archive ZIP",
+                    ])
+                })?;
+                writer.write_all(&bytes).map_err(|_| {
+                    locale::text([
+                        "Could not write model file into ZIP archive",
+                        "无法将模型文件写入 ZIP 压缩包",
+                        "モデルファイルを ZIP に書き込めません",
+                        "No se pudo escribir el archivo del modelo en el ZIP",
+                        "Impossible d’écrire le fichier du modèle dans le ZIP",
+                    ])
+                })?;
+            }
+            writer.finish().map_err(|_| {
+                locale::text([
+                    "Could not finalize ZIP archive",
+                    "无法完成 ZIP 压缩包打包",
+                    "ZIP アーカイブを完了できません",
+                    "No se pudo finalizar el archivo ZIP",
+                    "Impossible de finaliser l’archive ZIP",
+                ])
+            })?;
+        }
         staging.persist(&path).map_err(|_| {
             locale::text([
                 "Could not save export file",
@@ -1559,14 +2176,19 @@ fn read_local_image_paths(paths: Vec<std::path::PathBuf>) -> Result<Vec<PickedIm
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let mime_type = match ext.as_str() {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            _ => continue,
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            continue;
         }
-        .to_owned();
-        let meta = fs::metadata(&path).map_err(|_| {
+        let file = fs::File::open(&path).map_err(|_| {
+            locale::text([
+                "Could not read the selected image",
+                "无法读取所选图片",
+                "選択した画像を読み込めません",
+                "No se pudo leer la imagen seleccionada",
+                "Impossible de lire l’image sélectionnée",
+            ])
+        })?;
+        let meta = file.metadata().map_err(|_| {
             locale::text([
                 "Could not inspect the selected image",
                 "无法读取所选图片",
@@ -1585,15 +2207,31 @@ fn read_local_image_paths(paths: Vec<std::path::PathBuf>) -> Result<Vec<PickedIm
             ])
             .into());
         }
-        let bytes = fs::read(&path).map_err(|_| {
-            locale::text([
-                "Could not read the selected image",
-                "无法读取所选图片",
-                "選択した画像を読み込めません",
-                "No se pudo leer la imagen seleccionada",
-                "Impossible de lire l’image sélectionnée",
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+        file.take(MAX_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| {
+                locale::text([
+                    "Could not read the selected image",
+                    "无法读取所选图片",
+                    "選択した画像を読み込めません",
+                    "No se pudo leer la imagen seleccionada",
+                    "Impossible de lire l’image sélectionnée",
+                ])
+            })?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(locale::text([
+                "Each image must be smaller than 32 MB",
+                "单张图片大小不能超过 32 MB",
+                "1 枚の画像は 32 MB 未満である必要があります",
+                "Cada imagen debe pesar menos de 32 MB",
+                "Chaque image doit peser moins de 32 Mo",
             ])
-        })?;
+            .into());
+        }
+        let Some(detected_mime) = sniff_image_mime(&bytes) else {
+            continue;
+        };
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1601,7 +2239,7 @@ fn read_local_image_paths(paths: Vec<std::path::PathBuf>) -> Result<Vec<PickedIm
             .to_owned();
         results.push(PickedImageFile {
             name,
-            mime_type,
+            mime_type: detected_mime.to_owned(),
             data_base64: BASE64.encode(&bytes),
         });
     }
@@ -1692,6 +2330,7 @@ pub async fn choose_image_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn validates_gemini_openai_chat_and_openai_images_endpoints() {
@@ -1943,13 +2582,51 @@ mod tests {
             "id": "chat-1",
             "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "reasoning": "thinking" } }]
         });
-        let diag = summarize_no_image_body(&no_img, "");
+        let diag = summarize_no_image_body(&no_img, "", "");
         assert!(diag.contains("message=["));
         assert!(diag.contains("finish=stop"));
         assert_eq!(
-            summarize_no_image_body(&no_img, "Model refused"),
+            summarize_no_image_body(&no_img, "Model refused", ""),
             " (Model refused)"
         );
+        // Secret redaction removes API keys from echoed diagnostics.
+        assert!(!summarize_no_image_body(
+            &no_img,
+            "invalid key sk-super-secret-1234",
+            "sk-super-secret-1234"
+        )
+        .contains("sk-super-secret-1234"));
+        // Mixed empty envelope with both data & choices must NOT recurse infinitely.
+        let mixed_empty = json!({ "data": [{}], "choices": [{ "message": { "content": "" } }] });
+        let extracted_empty = extract_openai_images_parts(&mixed_empty);
+        assert!(extracted_empty.images.is_empty());
+        assert!(extracted_empty.remote_urls.is_empty());
+        // Markdown inline data URI is extracted only once (not duplicated).
+        let md_inline = json!({
+            "choices": [{ "message": { "content": "![layer](data:image/png;base64,QUFB)" } }]
+        });
+        let extracted_md = extract_openai_parts(&md_inline);
+        assert_eq!(extracted_md.images.len(), 1);
+        // 5xx errors must never trigger compatibility retry.
+        assert!(
+            next_openai_images_retry(default_opts, 500, "multipart internal error", true).is_none()
+        );
+        // Private-network & non-matching local URLs rejected by asset URL validator.
+        let private_url = reqwest::Url::parse("https://169.254.169.254/latest/meta-data").unwrap();
+        assert!(validate_asset_url(&private_url, None, false).is_err());
+        let local_http = reqwest::Url::parse("http://127.0.0.1:9999/secret.png").unwrap();
+        assert!(validate_asset_url(&local_http, None, false).is_err());
+        let same_origin = origin_of(&local_http);
+        assert!(validate_asset_url(&local_http, same_origin.as_ref(), false).is_ok());
+        // File vs ancestor directory conflict rejected in ZIP export.
+        assert!(build_leaf2d_zip_bytes(
+            "Mori",
+            &[
+                ("layers".into(), b"file".to_vec()),
+                ("layers/head.png".into(), b"\x89PNG\r\n\x1a\n".to_vec()),
+            ]
+        )
+        .is_err());
     }
 
     #[test]
@@ -2112,34 +2789,34 @@ mod tests {
         });
 
         // Standard /v1 with default model (generations + edits) succeed on 1st try each.
-        let b64_gen = execute_ai_image_request(
-            format!("http://{addr}/v1"),
-            String::new(),
-            String::new(),
-            "cute anime girl".into(),
-            vec![],
-            false,
-            Some("3:4".into()),
-            Some("auto".into()),
-        )
+        let b64_gen = execute_ai_image_request(AiImageRequest {
+            base_url: format!("http://{addr}/v1"),
+            api_key: String::new(),
+            model: String::new(),
+            prompt: "cute anime girl".into(),
+            reference_images: vec![],
+            output_layers: false,
+            aspect_ratio: Some("3:4".into()),
+            protocol: Some("auto".into()),
+        })
         .await
         .unwrap();
         assert_eq!(b64_gen.images.len(), 1);
         assert_eq!(b64_gen.images[0].data_base64, png_b64);
 
-        let b64_edit = execute_ai_image_request(
-            format!("http://{addr}/v1"),
-            String::new(),
-            String::new(),
-            "isolate front bangs".into(),
-            vec![ReferenceImageInput {
+        let b64_edit = execute_ai_image_request(AiImageRequest {
+            base_url: format!("http://{addr}/v1"),
+            api_key: String::new(),
+            model: String::new(),
+            prompt: "isolate front bangs".into(),
+            reference_images: vec![ReferenceImageInput {
                 mime_type: "image/png".into(),
                 data_base64: png_b64.clone(),
             }],
-            false,
-            Some("3:4".into()),
-            Some("auto".into()),
-        )
+            output_layers: false,
+            aspect_ratio: Some("3:4".into()),
+            protocol: Some("auto".into()),
+        })
         .await
         .unwrap();
         assert_eq!(b64_edit.images.len(), 1);
@@ -2147,35 +2824,35 @@ mod tests {
 
         // Strict gateway rejects missing response_format with HTTP 400 (`response_format` must be `url`),
         // automatically retries with `response_format: "url"`, fetches the returned image URL, and returns PNG bytes.
-        let url_gen = execute_ai_image_request(
-            format!("http://{addr}/url-gateway/v1"),
-            "sk-test".into(),
-            "gemini-nano-banana-3".into(),
-            "cute anime girl".into(),
-            vec![],
-            false,
-            Some("3:4".into()),
-            Some("auto".into()),
-        )
+        let url_gen = execute_ai_image_request(AiImageRequest {
+            base_url: format!("http://{addr}/url-gateway/v1"),
+            api_key: "sk-test".into(),
+            model: "gemini-nano-banana-3".into(),
+            prompt: "cute anime girl".into(),
+            reference_images: vec![],
+            output_layers: false,
+            aspect_ratio: Some("3:4".into()),
+            protocol: Some("auto".into()),
+        })
         .await
         .unwrap();
         assert_eq!(url_gen.images.len(), 1);
         assert_eq!(url_gen.images[0].mime_type, "image/png");
         assert_eq!(url_gen.images[0].data_base64, png_b64);
 
-        let url_edit = execute_ai_image_request(
-            format!("http://{addr}/url-gateway/v1"),
-            "sk-test".into(),
-            "gemini-nano-banana-3".into(),
-            "isolate front bangs".into(),
-            vec![ReferenceImageInput {
+        let url_edit = execute_ai_image_request(AiImageRequest {
+            base_url: format!("http://{addr}/url-gateway/v1"),
+            api_key: "sk-test".into(),
+            model: "gemini-nano-banana-3".into(),
+            prompt: "isolate front bangs".into(),
+            reference_images: vec![ReferenceImageInput {
                 mime_type: "image/png".into(),
                 data_base64: png_b64.clone(),
             }],
-            false,
-            Some("3:4".into()),
-            Some("auto".into()),
-        )
+            output_layers: false,
+            aspect_ratio: Some("3:4".into()),
+            protocol: Some("auto".into()),
+        })
         .await
         .unwrap();
         assert_eq!(url_edit.images.len(), 1);

@@ -188,6 +188,7 @@ pub struct Library {
 struct Model {
     root: PathBuf,
     entry: PathBuf,
+    display_name: Option<String>,
     files: Vec<String>,
     icon: Option<String>,
     vts_warning: Option<String>,
@@ -282,7 +283,11 @@ impl Registry {
                     "Le chemin du modèle doit être en UTF-8 valide",
                 ]))?
                 .to_owned(),
-            name: model_name_from_entry(&entry),
+            name: model
+                .display_name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| model_name_from_entry(&entry)),
             entry,
             files: model.files.clone(),
             builtin: model
@@ -347,6 +352,7 @@ impl Registry {
     fn list(&self, data_dir: &Path) -> Result<Library, String> {
         let directory = data_dir.join("models");
         fs::create_dir_all(&directory).map_err(|_| locale::text(CREATE_LIBRARY_FAILED))?;
+        recover_interrupted_replacements(&directory);
         let mut library = Library {
             directory: directory.to_string_lossy().into_owned(),
             models: Vec::new(),
@@ -664,6 +670,7 @@ impl Registry {
             .tempdir_in(&destination)
             .map_err(|_| locale::text(CREATE_LIBRARY_FAILED))?;
 
+        validate_no_path_conflicts(files.iter().map(|(r, _)| r.as_str()))?;
         let mut names = BTreeSet::new();
         let mut total: u64 = 0;
         for (resource, bytes) in files {
@@ -751,7 +758,12 @@ impl Registry {
                 "Le fichier du modèle n’est pas un JSON valide",
             ])
         })?;
-        validate_leaf2d_document(&existing.root, &existing.entry, &document)?;
+        validate_leaf2d_document(
+            &existing.root,
+            &existing.entry,
+            &document,
+            Some(json_bytes.len() as u64),
+        )?;
         let mut staging = tempfile::NamedTempFile::new_in(&existing.root)
             .map_err(|_| locale::text(SAVE_PREVIEW_FAILED))?;
         staging
@@ -817,11 +829,13 @@ impl Registry {
             return Err(locale::text(INVALID_AVATAR_PATH).into());
         }
 
+        // Hidden staging directory so concurrent or interrupted library scans never see partial work.
         let staging = tempfile::Builder::new()
-            .prefix("leaf2d-edit-")
+            .prefix(".leaf2d-edit-")
             .tempdir_in(&directory)
             .map_err(|_| locale::text(CREATE_LIBRARY_FAILED))?;
 
+        validate_no_path_conflicts(files.iter().map(|(r, _)| r.as_str()))?;
         let mut names = BTreeSet::new();
         let mut total: u64 = 0;
         for (resource, bytes) in files {
@@ -852,13 +866,13 @@ impl Registry {
             .into());
         }
 
-        let backup = directory.join(format!(
-            ".leaf2d-bak-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        // Deterministic backup name tied to the target directory so startup recovery can
+        // restore the previous avatar if the process terminates between renames.
+        let key_str = key.to_string_lossy();
+        let backup = directory.join(format!(".leaf2d-bak-{key_str}"));
+        if backup.exists() {
+            let _ = fs::remove_dir_all(&backup);
+        }
         let staged_path = staging.keep();
         fs::rename(&target, &backup).map_err(|_| {
             let _ = fs::remove_dir_all(&staged_path);
@@ -869,20 +883,92 @@ impl Registry {
             let _ = fs::remove_dir_all(&staged_path);
             return Err(locale::text(SAVE_PREVIEW_FAILED).into());
         }
+        let restore_backup = || {
+            let failed_dir = directory.join(format!(".leaf2d-failed-{key_str}"));
+            let _ = fs::remove_dir_all(&failed_dir);
+            if fs::rename(&target, &failed_dir).is_ok() && fs::rename(&backup, &target).is_ok() {
+                let _ = fs::remove_dir_all(&failed_dir);
+            }
+        };
+        let updated = match validate_model(&target) {
+            Ok(model) => model,
+            Err(err) => {
+                restore_backup();
+                return Err(err);
+            }
+        };
+        let info = match self.register(updated) {
+            Ok(info) => info,
+            Err(err) => {
+                restore_backup();
+                return Err(err);
+            }
+        };
+        if let Ok(mut state) = lock(&self.state) {
+            state
+                .models
+                .retain(|reg_id, model| reg_id == &info.id || !model.entry.starts_with(&target));
+        }
         let _ = fs::remove_dir_all(&backup);
         if let Ok(preview) = self.preview_path(id, data_dir) {
             let _ = fs::remove_file(preview);
         }
-        let updated = validate_model(&target)?;
-        lock(&self.state)?
-            .models
-            .retain(|_, model| !model.entry.starts_with(&target));
-        self.register(updated)
+        Ok(info)
     }
 }
 
 pub fn validate_leaf2d_resource_path(resource: &str) -> Result<(), String> {
     validate_resource(resource)
+}
+
+fn validate_no_path_conflicts<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let mut files = BTreeSet::new();
+    let mut dirs = BTreeSet::new();
+    for resource in paths {
+        validate_resource(resource)?;
+        let lower = resource.to_lowercase();
+        if !files.insert(lower.clone()) || dirs.contains(&lower) {
+            return Err(locale::text(UNSAFE_RESOURCE_PATH).into());
+        }
+        let mut cursor = lower.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if files.contains(parent) {
+                return Err(locale::text(UNSAFE_RESOURCE_PATH).into());
+            }
+            dirs.insert(parent.to_owned());
+            cursor = parent;
+        }
+    }
+    Ok(())
+}
+
+fn recover_interrupted_replacements(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(target_name) = name_str.strip_prefix(".leaf2d-bak-") {
+            if target_name.is_empty()
+                || target_name.starts_with('.')
+                || target_name.contains('/')
+                || target_name.contains('\\')
+            {
+                continue;
+            }
+            let target = directory.join(target_name);
+            if !target.exists() {
+                let _ = fs::rename(entry.path(), &target);
+            } else if validate_model(&target).is_ok() {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        } else if name_str.starts_with(".leaf2d-edit-") || name_str.starts_with(".leaf2d-failed-") {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn copy_model(source: &Model, destination: &Path) -> Result<Model, String> {
@@ -1205,11 +1291,61 @@ fn find_entry(path: &Path) -> Result<PathBuf, String> {
         .map_err(|_| locale::text(ENTRY_INACCESSIBLE).into())
 }
 
+fn is_finite_f64(val: Option<&Value>) -> bool {
+    val.and_then(Value::as_f64).is_some_and(f64::is_finite)
+}
+
+fn is_vec2(val: Option<&Value>) -> bool {
+    val.and_then(Value::as_array).is_some_and(|arr| {
+        arr.len() == 2
+            && arr[0].as_f64().is_some_and(f64::is_finite)
+            && arr[1].as_f64().is_some_and(f64::is_finite)
+    })
+}
+
+fn is_rect4(val: Option<&Value>) -> bool {
+    val.and_then(Value::as_array).is_some_and(|arr| {
+        arr.len() == 4
+            && arr.iter().all(|v| v.as_f64().is_some_and(f64::is_finite))
+            && arr[2].as_f64().is_some_and(|w| w > 0.0)
+            && arr[3].as_f64().is_some_and(|h| h > 0.0)
+    })
+}
+
+fn is_valid_region(val: Option<&Value>) -> bool {
+    val.and_then(Value::as_object).is_some_and(|obj| {
+        is_vec2(obj.get("Center"))
+            && obj
+                .get("Radius")
+                .and_then(Value::as_array)
+                .is_some_and(|r| {
+                    r.len() == 2
+                        && r[0].as_f64().is_some_and(|x| x.is_finite() && x > 0.0)
+                        && r[1].as_f64().is_some_and(|y| y.is_finite() && y > 0.0)
+                })
+    })
+}
+
+fn is_valid_sway(val: &Value) -> bool {
+    val.as_object().is_some_and(|obj| {
+        is_vec2(obj.get("Pivot"))
+            && obj
+                .get("Length")
+                .and_then(Value::as_f64)
+                .is_some_and(|v| v.is_finite() && v > 0.0)
+            && is_finite_f64(obj.get("Amplitude"))
+            && obj
+                .get("Power")
+                .is_none_or(|p| p.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0))
+    })
+}
+
 fn validate_leaf2d_document(
     root: &Path,
     entry: &Path,
     document: &Value,
-) -> Result<(BTreeSet<String>, Option<String>, u64), String> {
+    proposed_entry_len: Option<u64>,
+) -> Result<(BTreeSet<String>, Option<String>, u64, String), String> {
     if document.get("Version").and_then(Value::as_u64) != Some(1) {
         return Err(locale::text([
             "Unsupported Leaf2D model version",
@@ -1220,10 +1356,23 @@ fn validate_leaf2d_document(
         ])
         .into());
     }
-    let name_ok = document
+    let invalid_structure = || {
+        locale::text([
+            "The leaf2d.json model structure is invalid",
+            "leaf2d.json 模型结构无效",
+            "leaf2d.json モデルの構造が無効です",
+            "La estructura del modelo leaf2d.json no es válida",
+            "La structure du modèle leaf2d.json est invalide",
+        ])
+        .to_owned()
+    };
+    let display_name = document
         .get("Name")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid_structure)?
+        .to_owned();
     let canvas_ok = document
         .get("Canvas")
         .and_then(Value::as_object)
@@ -1238,22 +1387,10 @@ fn validate_leaf2d_document(
     let layers = document
         .get("Layers")
         .and_then(Value::as_array)
-        .filter(|items| !items.is_empty());
-    let rig_ok = document
-        .get("Rig")
-        .and_then(Value::as_object)
-        .and_then(|r| r.get("Head"))
-        .and_then(Value::as_object)
-        .is_some();
-    if !name_ok || !canvas_ok || layers.is_none() || !rig_ok {
-        return Err(locale::text([
-            "The leaf2d.json model structure is invalid",
-            "leaf2d.json 模型结构无效",
-            "leaf2d.json モデルの構造が無効です",
-            "La estructura del modelo leaf2d.json no es válida",
-            "La structure du modèle leaf2d.json est invalide",
-        ])
-        .into());
+        .filter(|items| !items.is_empty())
+        .ok_or_else(invalid_structure)?;
+    if !canvas_ok {
+        return Err(invalid_structure());
     }
 
     let mut resources = BTreeSet::new();
@@ -1273,9 +1410,122 @@ fn validate_leaf2d_document(
         Ok(())
     };
 
-    for layer in layers.unwrap() {
-        add(layer.get("File"))?;
+    let mut layer_ids = BTreeSet::new();
+    for layer in layers {
+        let obj = layer.as_object().ok_or_else(invalid_structure)?;
+        let id = obj
+            .get("Id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid_structure)?;
+        if !layer_ids.insert(id.to_owned()) {
+            return Err(invalid_structure());
+        }
+        if !is_finite_f64(obj.get("Scale"))
+            || !is_finite_f64(obj.get("Rotation"))
+            || !is_vec2(obj.get("Anchor"))
+            || !is_vec2(obj.get("Position"))
+        {
+            return Err(invalid_structure());
+        }
+        if let Some(d) = obj.get("Depth") {
+            if !is_finite_f64(Some(d)) {
+                return Err(invalid_structure());
+            }
+        }
+        if let Some(o) = obj.get("Opacity") {
+            if !is_finite_f64(Some(o)) {
+                return Err(invalid_structure());
+            }
+        }
+        if let Some(s) = obj.get("Step") {
+            if !s.as_f64().is_some_and(|v| v.is_finite() && v > 0.0) {
+                return Err(invalid_structure());
+            }
+        }
+        if let Some(c) = obj.get("Crop") {
+            if !is_rect4(Some(c)) {
+                return Err(invalid_structure());
+            }
+        }
+        if let Some(erase) = obj.get("Erase") {
+            let Some(arr) = erase.as_array() else {
+                return Err(invalid_structure());
+            };
+            if !arr.iter().all(|rect| is_rect4(Some(rect))) {
+                return Err(invalid_structure());
+            }
+        }
+        if let Some(sway) = obj.get("Sway") {
+            let Some(arr) = sway.as_array() else {
+                return Err(invalid_structure());
+            };
+            if !arr.iter().all(is_valid_sway) {
+                return Err(invalid_structure());
+            }
+        }
+        add(obj.get("File"))?;
     }
+
+    let rig = document
+        .get("Rig")
+        .and_then(Value::as_object)
+        .ok_or_else(invalid_structure)?;
+    let waist_ok = rig
+        .get("Waist")
+        .and_then(Value::as_object)
+        .is_some_and(|w| is_vec2(w.get("Point")));
+    let neck_ok = rig
+        .get("Neck")
+        .and_then(Value::as_object)
+        .is_some_and(|n| is_vec2(n.get("Point")));
+    let head = rig
+        .get("Head")
+        .and_then(Value::as_object)
+        .ok_or_else(invalid_structure)?;
+    let head_layer_ok = head
+        .get("Layer")
+        .and_then(Value::as_str)
+        .is_some_and(|id| layer_ids.contains(id));
+    if !waist_ok
+        || !neck_ok
+        || !head_layer_ok
+        || !is_valid_region(head.get("Sphere"))
+        || !is_valid_region(head.get("EyeL"))
+        || !is_valid_region(head.get("EyeR"))
+        || !is_valid_region(head.get("Mouth"))
+        || !is_vec2(head.get("NeckFade"))
+    {
+        return Err(invalid_structure());
+    }
+    if let Some(b) = head.get("BrowL") {
+        if !is_valid_region(Some(b)) {
+            return Err(invalid_structure());
+        }
+    }
+    if let Some(b) = head.get("BrowR") {
+        if !is_valid_region(Some(b)) {
+            return Err(invalid_structure());
+        }
+    }
+    if let Some(hair) = rig.get("Hair") {
+        let Some(hair_obj) = hair.as_object() else {
+            return Err(invalid_structure());
+        };
+        if let Some(sphere) = hair_obj.get("Sphere") {
+            if !is_valid_region(Some(sphere)) {
+                return Err(invalid_structure());
+            }
+        }
+        for key in ["SideL", "SideR", "TailL", "TailR"] {
+            if let Some(sway) = hair_obj.get(key) {
+                if !is_valid_sway(sway) {
+                    return Err(invalid_structure());
+                }
+            }
+        }
+    }
+
     if let Some(reference) = document.get("Reference").and_then(Value::as_object) {
         if let Some(file) = reference.get("File") {
             add(Some(file))?;
@@ -1329,13 +1579,12 @@ fn validate_leaf2d_document(
         }
     }
 
-    resources.insert(
-        entry
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(locale::text(ENTRY_INACCESSIBLE))?
-            .to_owned(),
-    );
+    let entry_name = entry
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(locale::text(ENTRY_INACCESSIBLE))?
+        .to_owned();
+    resources.insert(entry_name.clone());
     let icon = explicit_icon.or_else(|| find_icon(root, entry, &resources));
     if let Some(icon) = &icon {
         resources.insert(icon.clone());
@@ -1343,17 +1592,29 @@ fn validate_leaf2d_document(
     if resources.len() > MAX_ENTRIES {
         return Err(locale::text(TOO_MANY_RESOURCES).into());
     }
-    let mut total = 0;
+    let mut total: u64 = 0;
     for resource in &resources {
-        let file = checked_resource(root, resource)?;
-        total += fs::metadata(file)
-            .map_err(|_| locale::text(CHECK_RESOURCE_FAILED))?
-            .len();
+        let size = if resource == &entry_name {
+            if let Some(proposed) = proposed_entry_len {
+                proposed
+            } else {
+                let file = checked_resource(root, resource)?;
+                fs::metadata(file)
+                    .map_err(|_| locale::text(CHECK_RESOURCE_FAILED))?
+                    .len()
+            }
+        } else {
+            let file = checked_resource(root, resource)?;
+            fs::metadata(file)
+                .map_err(|_| locale::text(CHECK_RESOURCE_FAILED))?
+                .len()
+        };
+        total = total.saturating_add(size);
         if total > MAX_TOTAL_BYTES {
             return Err(locale::text(MODEL_TOO_LARGE).into());
         }
     }
-    Ok((resources, icon, total))
+    Ok((resources, icon, total, display_name))
 }
 
 fn validate_model(path: &Path) -> Result<Model, String> {
@@ -1379,7 +1640,8 @@ fn validate_model(path: &Path) -> Result<Model, String> {
             ])
         })?;
     if is_leaf2d_entry(&entry) {
-        let (mut resources, icon, total) = validate_leaf2d_document(&root, &entry, &document)?;
+        let (mut resources, icon, total, display_name) =
+            validate_leaf2d_document(&root, &entry, &document, None)?;
         let (config, vts_warning) = match super::vts::model_config(&entry) {
             Ok(config) => (config.map(|(_, value)| value), None),
             Err(warning) => (None, Some(warning)),
@@ -1394,6 +1656,7 @@ fn validate_model(path: &Path) -> Result<Model, String> {
         return Ok(Model {
             root,
             entry,
+            display_name: Some(display_name),
             files: resources.into_iter().collect(),
             icon,
             vts_warning,
@@ -1537,6 +1800,7 @@ fn validate_model(path: &Path) -> Result<Model, String> {
     Ok(Model {
         root,
         entry,
+        display_name: None,
         files: resources.into_iter().collect(),
         icon,
         vts_warning,
@@ -3235,8 +3499,39 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated.id, saved.id);
+        assert_eq!(updated.name, "Mori Edited");
         let reloaded = fs::read_to_string(&updated.path).unwrap();
         assert!(reloaded.contains("Mori Edited"));
+
+        // Interrupted replacement backup (.leaf2d-bak-<dir>) is automatically recovered on list().
+        let model_dir = Path::new(&updated.path).parent().unwrap().to_path_buf();
+        let dir_name = model_dir.file_name().unwrap().to_str().unwrap().to_owned();
+        let backup_dir = model_dir
+            .parent()
+            .unwrap()
+            .join(format!(".leaf2d-bak-{dir_name}"));
+        fs::rename(&model_dir, &backup_dir).unwrap();
+        assert!(!model_dir.exists());
+        let recovered_lib = registry.list(data.path()).unwrap();
+        assert!(model_dir.exists());
+        assert!(!backup_dir.exists());
+        assert!(recovered_lib.models.iter().any(|m| m.name == "Mori Edited"));
+
+        // Incomplete Leaf2D document lacking required layer/rig fields is rejected natively.
+        let bad_doc = serde_json::json!({
+            "Version": 1,
+            "Name": "Broken",
+            "Canvas": { "Width": 512, "Height": 512 },
+            "Layers": [{ "File": "layers/head.png" }],
+            "Rig": { "Head": {} }
+        });
+        assert!(registry
+            .update_leaf2d_document(
+                &saved.id,
+                &serde_json::to_vec(&bad_doc).unwrap(),
+                data.path(),
+            )
+            .is_err());
 
         // Replacing a custom Leaf2D model atomically updates both layers and document.
         let mut expanded = edited.clone();
