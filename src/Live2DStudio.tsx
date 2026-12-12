@@ -1110,6 +1110,11 @@ export function Live2DStudio({
       baseLower.includes('googleapis.com') &&
       (settings.aiApiProtocol === 'gemini' || settings.aiApiProtocol === 'auto');
 
+    const baseParts: Partial<
+      Record<'back_hair' | 'head' | 'body' | 'bangs', { bytes: Uint8Array; mimeType: string }>
+    > = {};
+
+    let extras: AutoRigLayerInput[] = [];
     if (isGeminiNative) {
       setBusyLabel(t('aiAvatar.stepSplitting'));
       const nativeRes = await invoke<AiImageResponse>('ai_generate_image', {
@@ -1125,41 +1130,18 @@ export function Live2DStudio({
       if (opIdRef.current !== op) return { layers: [] };
 
       if (nativeRes.images.length >= 4) {
-        const backHair = {
-          bytes: base64ToUint8(nativeRes.images[0].dataBase64),
-          mimeType: nativeRes.images[0].mimeType,
-        };
-        const headFull = {
-          bytes: base64ToUint8(nativeRes.images[1].dataBase64),
-          mimeType: nativeRes.images[1].mimeType,
-        };
-        const body = {
-          bytes: base64ToUint8(nativeRes.images[2].dataBase64),
-          mimeType: nativeRes.images[2].mimeType,
-        };
-        const frontHair = {
-          bytes: base64ToUint8(nativeRes.images[3].dataBase64),
-          mimeType: nativeRes.images[3].mimeType,
-        };
-        const decomposed = await decomposeFineAiLayers({
-          backHair,
-          body,
-          headFull,
-          frontHair,
-          tolerance,
-        });
-        if (opIdRef.current !== op) return { layers: [] };
-        const extras: AutoRigLayerInput[] = nativeRes.images.slice(4, 6).map((img, i) => ({
+        const roles = ['back_hair', 'head', 'body', 'bangs'] as const;
+        for (const [i, role] of roles.entries()) {
+          const img = nativeRes.images[i];
+          baseParts[role] = { bytes: base64ToUint8(img.dataBase64), mimeType: img.mimeType };
+        }
+        extras = nativeRes.images.slice(4, 6).map((img, i) => ({
           id: i === 0 ? 'accessory' : `layer_${i + 5}`,
           name: i === 0 ? 'Accessory' : `Layer ${i + 5}`,
           role: i === 0 ? 'accessory' : 'custom',
           bytes: base64ToUint8(img.dataBase64),
           mimeType: img.mimeType,
         }));
-        return {
-          ...decomposed,
-          layers: [...decomposed.layers, ...extras],
-        };
       }
     }
 
@@ -1175,17 +1157,13 @@ export function Live2DStudio({
       { key: 'body', role: 'body', name: 'Body & Outfit', labelKey: 'aiAvatar.roleBody' },
       { key: 'bangs', role: 'bangs', name: 'Front Hair', labelKey: 'aiAvatar.roleBangs' },
     ];
-    const baseParts: Partial<
-      Record<'back_hair' | 'head' | 'body' | 'bangs', { bytes: Uint8Array; mimeType: string }>
-    > = {};
-
-    let completed = 0;
-    for (let i = 0; i < parts.length; i += 2) {
+    const pending = parts.filter((p) => !baseParts[p.key]);
+    for (let i = 0; i < pending.length; i += 2) {
       if (opIdRef.current !== op) return { layers: [] };
-      const batch = parts.slice(i, i + 2);
+      const batch = pending.slice(i, i + 2);
       setBusyLabel(
         t('aiAvatar.stepSplittingPart', {
-          current: Math.min(parts.length, completed + 1),
+          current: i + 1,
           total: parts.length,
           part: batch.map((p) => t(p.labelKey)).join(' / '),
         }),
@@ -1212,7 +1190,6 @@ export function Live2DStudio({
       for (const item of batchRes) {
         if (item) baseParts[item.key] = { bytes: item.bytes, mimeType: item.mimeType };
       }
-      completed += batch.length;
     }
 
     if (!baseParts.head) {
@@ -1266,7 +1243,7 @@ export function Live2DStudio({
     const headMouthOpen =
       mouthOpenSettled.status === 'fulfilled' ? mouthOpenSettled.value : undefined;
 
-    return decomposeFineAiLayers({
+    const decomposed = await decomposeFineAiLayers({
       backHair: baseParts.back_hair,
       body: baseParts.body,
       headFull: baseParts.head,
@@ -1277,6 +1254,8 @@ export function Live2DStudio({
       headMouthOpen,
       tolerance,
     });
+    if (opIdRef.current !== op) return { layers: [] };
+    return { ...decomposed, layers: [...decomposed.layers, ...extras] };
   }
 
   const isLocalEndpoint = /^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(
