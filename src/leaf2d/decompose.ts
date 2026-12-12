@@ -1330,7 +1330,7 @@ export function extractFineFacialLayers(options: {
           for (let y = 0; y < rh; y++) {
             for (let x = 0; x < rw; x++) {
               const sp = y * rw + x;
-              if (scleraMask[sp] && !eyeLashMask[sp] && localDiffHI[sp] > 16) irisRaw[sp] = 1;
+              if (scleraMask[sp] && localDiffHI[sp] > 38) irisRaw[sp] = 1;
             }
           }
           const irisComps = findComponents(dilateMask(irisRaw, rw, rh, 1), rw, rh, 24);
@@ -1397,9 +1397,17 @@ export function extractFineFacialLayers(options: {
                 // Iris output (decontaminated against local sclera)
                 if (irisClipDil[sp] && scleraMask[sp] && headFull[idx + 3] >= 128) {
                   const d = localDiffHI[sp];
-                  let a = clamp((d - 8) / 22, 0, 1);
-                  if (irisInner[sp]) a = 1;
-                  else if (irisClipped[sp] && d > 10) a = Math.max(0.9, a);
+                  let a = 1;
+                  if (!irisInner[sp]) {
+                    // Compare the edge with adjacent iris ink so it doesn't carry the eye white.
+                    let peak = Math.max(110, d);
+                    for (const n of [sp - 1, sp + 1, sp - rw, sp + rw]) {
+                      if (irisClipped[n] && Math.abs((n % rw) - x) <= 1) {
+                        peak = Math.max(peak, localDiffHI[n]);
+                      }
+                    }
+                    a = d > 16 ? d / peak : 0;
+                  }
                   if (a > 0.03) {
                     let r = headFull[idx];
                     let g = headFull[idx + 1];
@@ -1488,7 +1496,7 @@ export function extractFineFacialLayers(options: {
                 const mx = Math.max(r, g, b);
                 const mn = Math.min(r, g, b);
                 const sat = mx > 0 ? (mx - mn) / mx : 0;
-                if (lum > 0.78 && sat < 0.24) {
+                if (lum > 0.9 && sat < 0.12) {
                   hlMask[gp] = 1;
                   hlCount++;
                   if (gx < hlX0) hlX0 = gx;
@@ -1502,36 +1510,37 @@ export function extractFineFacialLayers(options: {
             let hlRgba: Uint8ClampedArray<ArrayBuffer> | null = null;
             if (hlCount >= 6 && hlCount <= irisPxCount * 0.36) {
               hlRgba = new Uint8ClampedArray(total * 4);
+              // Exclude the translucent rim from the iris colors sampled for inpainting.
+              const footprint = dilateMask(hlMask, width, height, 1);
+              inpaintHoleRegion(
+                irisRgba,
+                footprint,
+                width,
+                height,
+                hlX0 - 1,
+                hlY0 - 1,
+                hlX1 + 1,
+                hlY1 + 1,
+              );
               for (let gy = Math.max(1, hlY0 - 1); gy <= Math.min(height - 2, hlY1 + 1); gy++) {
                 const row = gy * width;
                 for (let gx = Math.max(1, hlX0 - 1); gx <= Math.min(width - 2, hlX1 + 1); gx++) {
                   const gp = row + gx;
+                  if (!footprint[gp]) continue;
                   const idx = gp * 4;
-                  if (hlMask[gp]) {
-                    hlRgba[idx] = irisRgba[idx];
-                    hlRgba[idx + 1] = irisRgba[idx + 1];
-                    hlRgba[idx + 2] = irisRgba[idx + 2];
-                    hlRgba[idx + 3] = 255;
-                  } else if (
-                    irisRgba[idx + 3] > 180 &&
-                    (hlMask[gp - 1] || hlMask[gp + 1] || hlMask[gp - width] || hlMask[gp + width])
-                  ) {
-                    const lum =
-                      (irisRgba[idx] * 0.299 +
-                        irisRgba[idx + 1] * 0.587 +
-                        irisRgba[idx + 2] * 0.114) /
-                      255;
-                    const a = clamp((lum - 0.56) / 0.24, 0, 0.72);
-                    if (a > 0.08) {
-                      hlRgba[idx] = 255;
-                      hlRgba[idx + 1] = 255;
-                      hlRgba[idx + 2] = 255;
-                      hlRgba[idx + 3] = Math.round(a * 255);
-                    }
+                  const base = irisRgba[idx] + irisRgba[idx + 1] + irisRgba[idx + 2];
+                  const observed = headFull[idx] + headFull[idx + 1] + headFull[idx + 2];
+                  const a = hlMask[gp] ? 1 : (observed - base) / Math.max(1, 3 * 255 - base);
+                  if (a <= 0.06) {
+                    irisRgba.set(headFull.subarray(idx, idx + 3), idx);
+                    continue;
                   }
+                  for (let c = idx; c < idx + 3; c++) {
+                    hlRgba[c] = (headFull[c] - (1 - a) * irisRgba[c]) / a;
+                  }
+                  hlRgba[idx + 3] = 255 * a;
                 }
               }
-              inpaintHoleRegion(irisRgba, hlMask, width, height, hlX0, hlY0, hlX1, hlY1, 14);
             }
 
             // Separate lower eyelash rim ONLY when genuine non-skin lash-colored pixels exist below the eye!

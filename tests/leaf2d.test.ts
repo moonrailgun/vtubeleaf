@@ -692,8 +692,11 @@ test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, 
   for (const ex of [96, 164]) {
     headFull.set([46, 30, 26, 255], (111 * W + ex) * 4);
     paintEllipse(headFull, ex, 124, 11, 12, 48, 148, 92);
+    headFull.set([149, 199, 172, 255], (124 * W + ex + 11) * 4); // iris rim over white
     paintEllipse(headFull, ex, 124, 5, 6, 20, 48, 34);
+    paintEllipse(headFull, ex, 131, 4, 2, 200, 230, 190);
     paintEllipse(headFull, ex - 4, 120, 3, 3, 255, 255, 255);
+    headFull.set([152, 202, 174, 255], (120 * W + ex - 8) * 4); // half-white glint edge
   }
 
   // Closed-eye head: replace open eyes with artist-drawn closed dark eyelash arcs on blank skin!
@@ -728,6 +731,18 @@ test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, 
     res.layers.find((l) => l.role === 'mouthOpen')!.rgba[(197 * W + 130) * 4 + 3] > 200,
     'retain the curved bottom of an open smile below the estimated jaw cutoff',
   );
+  const glint = res.layers.find((l) => l.role === 'eyeHighlightL')!.rgba;
+  assert.equal(glint[(120 * W + 92) * 4 + 3], 255, 'white glint separates');
+  assert.equal(glint[(131 * W + 96) * 4 + 3], 0, 'pale green stays on the iris');
+  const iris = res.layers.find((l) => l.role === 'irisL')!.rgba;
+  const rim = (124 * W + 107) * 4;
+  assert.ok(Math.abs(iris[rim + 3] - 128) < 4, 'iris edge retains fractional coverage');
+  assert.ok(Math.abs(iris[rim] - 48) < 4, 'moving iris carries no white fringe');
+  const edge = (120 * W + 88) * 4;
+  const alpha = glint[edge + 3] / 255;
+  assert.ok(alpha > 0.35 && alpha < 0.65, 'glint carries the translucent edge');
+  assert.ok(iris[edge] < 70, 'no pale outline remains on the moving iris');
+  assert.ok(Math.abs(glint[edge] * alpha + iris[edge] * (1 - alpha) - headFull[edge]) < 3);
   const lash = res.layers.find((l) => l.role === 'eyelidL')!.rgba;
   assert.equal(lash[(116 * W + 96) * 4 + 3], 0, 'shadow stays behind the iris');
   assert.equal(lash[(111 * W + 96) * 4], 46, 'no pale seam between dark lashes and iris');
