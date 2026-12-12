@@ -703,7 +703,7 @@ test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, 
   // Open mouth head: replace closed mouth with open smile (teeth + rose cavity)
   const headMouthOpen = new Uint8ClampedArray(headFull);
   paintEllipse(headMouthOpen, 130, 174, 16, 4, 252, 228, 212); // clear closed smile
-  paintEllipse(headMouthOpen, 130, 177, 17, 12, 160, 68, 76);
+  paintEllipse(headMouthOpen, 130, 180, 20, 17, 160, 68, 76);
   paintEllipse(headMouthOpen, 130, 169, 13, 3, 255, 252, 250);
 
   const res = extractFineFacialLayers({
@@ -719,6 +719,10 @@ test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, 
   assert.equal(res.hasLayeredEyes, true);
   assert.equal(res.hasClosedEyeLayers, true);
   assert.equal(res.hasOpenMouthLayer, true);
+  assert.ok(
+    res.layers.find((l) => l.role === 'mouthOpen')!.rgba[(197 * W + 130) * 4 + 3] > 200,
+    'retain the curved bottom of an open smile below the estimated jaw cutoff',
+  );
 
   const roles = new Set(res.layers.map((l) => l.role));
   for (const required of [

@@ -1910,7 +1910,14 @@ export function extractFineFacialLayers(options: {
     const mx0 = Math.max(0, Math.floor(faceCx - eyeSpan * 0.44));
     const mx1 = Math.min(width - 1, Math.ceil(faceCx + eyeSpan * 0.44));
     const my0 = Math.max(0, Math.floor(mouthMinY));
-    const my1 = Math.min(height - 1, Math.ceil(Math.min(headGeo.chinY - 4, eyeY + eyeSpan * 1.02)));
+    // A pointed chin can put the estimated cutoff across the lower lip of an open smile.
+    const smileBottom = mouthComp
+      ? Math.min(headGeo.neckY - 4, mouthComp.cy + (mouthComp.x1 - mouthComp.x0 + 1) * 0.7)
+      : 0;
+    const my1 = Math.min(
+      height - 1,
+      Math.ceil(Math.max(smileBottom, Math.min(headGeo.chinY - 4, eyeY + eyeSpan * 1.02))),
+    );
     const mouthIgnoreMask = new Uint8Array(total);
     for (let y = my0; y <= my1; y++) {
       const row = y * width;
