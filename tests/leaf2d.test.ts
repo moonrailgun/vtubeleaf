@@ -256,6 +256,33 @@ test('deformLayerVertices drives 3D spherical parallax, blink squash without inv
     outTail[0] - tailTestPt[0] < outHead[0] - centerPt[0],
     'Back twin-tail lags behind face for 3D depth parallax while staying anchored to the head',
   );
+
+  // The AI split has a separate back layer. Its hair tie, bangs and tail share one root.
+  const back = { ...bangsLayer, Id: 'back', Role: 'backHair' as const, Depth: -0.22 };
+  doc.Layers.push(back);
+  layerMap.set(back.Id, back);
+  tailLayer.Position = tailLayer.Anchor;
+  const root = new Float32Array(doc.Rig.Hair!.TailL!.Pivot);
+  const ratio = (headLayer.Scale * doc.Rig.Head.Sphere.Radius[0]) / doc.Rig.Hair!.Sphere.Radius[0];
+  for (const angle of [-30, 30]) {
+    const params = { ...openParams, ParamAngleX: angle, ParamAngleY: angle };
+    const bones = computeBones(doc, params, layerMap);
+    const [bangs, rear, tail] = [bangsLayer, back, tailLayer].map((layer) => {
+      const out = new Float32Array(2);
+      deformLayerVertices(root, out, {
+        doc,
+        layer,
+        layerMap,
+        bones,
+        params,
+        matrix: Mat2D.mul(bones.head, layerMatrix(layer)),
+        headParallaxRatio: ratio,
+      });
+      return out;
+    });
+    assert.deepEqual(rear, bangs);
+    assert.deepEqual(tail, bangs);
+  }
 });
 
 test('Leaf2DPhysicsEngine responds to head turns, wind, strength, and fixed FPS controls', () => {

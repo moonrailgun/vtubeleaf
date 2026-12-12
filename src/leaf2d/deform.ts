@@ -876,16 +876,10 @@ export function deformLayerVertices(
           return bd > 0 ? -bd * 0.55 : bd;
         })()
       : null;
-  const fallbackTailAttachDepth =
-    backHairRootDepth === null
-      ? Math.min(
-          headSurfaceDepth,
-          bangsLayerSpec != null
-            ? resolveDefaultLayerDepth(bangsLayerSpec, hairRig) *
-                computeParallaxRatioFor(bangsLayerSpec)
-            : headSurfaceDepth,
-        ) * 0.92
-      : null;
+  const crownDepth = bangsLayerSpec
+    ? resolveDefaultLayerDepth(bangsLayerSpec, hairRig) * computeParallaxRatioFor(bangsLayerSpec)
+    : headSurfaceDepth;
+  const crownY = headSphere.Center[1] + headSphere.Radius[1] * 0.18;
 
   // For `neck` 3-tier Body -> Neck -> Head FK, map each neck rest point into common scene rest
   // space -> sibling local space so mismatched layer Positions, Scales, Spheres, or defaults still
@@ -1270,51 +1264,41 @@ export function deformLayerVertices(
         x = tmp[0];
         y = tmp[1];
       }
-      // Keep backHair and twin-tails pinned seamlessly at the tail root!
-      // When a dedicated `backHair` exists, blend from `backHair`'s depth at the pivot into the
-      // tail's authored depth; when `backHair` is absent (e.g. bundled Leafy), pin the tail root
-      // to the posed bangs/head attachment surface so ±30° yaw never detaches the ponytail cap!
+      // Crown and ponytail roots share the bangs' surface. Let only hanging hair lag behind.
+      const tail = role === 'hairTailL' ? tailL : role === 'hairTailR' ? tailR : undefined;
       let backDepth = parallaxDepth > 0 ? -parallaxDepth * 0.55 : parallaxDepth;
-      if (role === 'hairTailL' || role === 'hairTailR') {
-        const tailSpec = role === 'hairTailL' ? tailL : tailR;
-        if (tailSpec) {
-          const dRoot =
-            Math.hypot(rest[i] - tailSpec.Pivot[0], rest[i + 1] - tailSpec.Pivot[1]) /
-            Math.max(1, tailSpec.Length);
-          if (backHairRootDepth !== null) {
-            const blend = smoothstep(0.02, 0.38, dRoot);
-            backDepth = backHairRootDepth + (backDepth - backHairRootDepth) * blend;
-            applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', disp);
-            x += disp[0];
-            y += disp[1];
-          } else if (fallbackTailAttachDepth !== null) {
-            const blend = smoothstep(0.04, 0.36, dRoot);
-            applySkull3D(
-              rest[i],
-              rest[i + 1],
-              headSphere,
-              thx,
-              thy,
-              fallbackTailAttachDepth,
-              bangsLayerSpec ? 'hair' : 'head',
-              disp,
-              hasSeparateEars,
-            );
-            applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', dispAlt);
-            x += disp[0] + (dispAlt[0] - disp[0]) * blend;
-            y += disp[1] + (dispAlt[1] - disp[1]) * blend;
-          } else {
-            applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', disp);
-            x += disp[0];
-            y += disp[1];
-          }
-        } else {
-          applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', disp);
-          x += disp[0];
-          y += disp[1];
+      const dRoot = tail
+        ? Math.hypot(rest[i] - tail.Pivot[0], rest[i + 1] - tail.Pivot[1]) /
+          Math.max(1, tail.Length)
+        : 0;
+      if (backHairRootDepth !== null) {
+        if (tail) {
+          backDepth =
+            backHairRootDepth + (backDepth - backHairRootDepth) * smoothstep(0.02, 0.38, dRoot);
         }
+        if (bangsLayerSpec) {
+          const fall = smoothstep(crownY, headRig.NeckFade[0], rest[i + 1]);
+          backDepth = crownDepth + (backDepth - crownDepth) * fall;
+        }
+      }
+      applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', disp);
+      if (tail && backHairRootDepth === null) {
+        // Standalone tails (including bundled Leafy) attach directly to the head or bangs.
+        const blend = smoothstep(0.04, 0.36, dRoot);
+        applySkull3D(
+          rest[i],
+          rest[i + 1],
+          headSphere,
+          thx,
+          thy,
+          Math.min(headSurfaceDepth, crownDepth) * 0.92,
+          bangsLayerSpec ? 'hair' : 'head',
+          dispAlt,
+          hasSeparateEars,
+        );
+        x += dispAlt[0] + (disp[0] - dispAlt[0]) * blend;
+        y += dispAlt[1] + (disp[1] - dispAlt[1]) * blend;
       } else {
-        applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, backDepth, 'hair', disp);
         x += disp[0];
         y += disp[1];
       }
