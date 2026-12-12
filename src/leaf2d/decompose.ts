@@ -2548,6 +2548,85 @@ export function computeReconstructionFidelity(
   return Number(clamp((1 - errorSum / fgCount) * 100, 0, 100).toFixed(1));
 }
 
+/** Keep the portrait's air gaps, with overlap under the face and outfit for head turns. */
+export function constrainBackHairToPortrait(
+  back: Uint8ClampedArray<ArrayBuffer>,
+  portrait: Uint8ClampedArray,
+  covers: Uint8ClampedArray[],
+  width: number,
+  height: number,
+  landmarks: DetectedFacialLandmarks,
+): Uint8ClampedArray<ArrayBuffer> {
+  const total = width * height;
+  const covered = new Uint8Array(total);
+  for (const layer of covers) {
+    for (let p = 0; p < total; p++) {
+      if (layer[p * 4 + 3] > 100) covered[p] = 1;
+    }
+  }
+  const visible = new Uint8Array(total);
+  let opaque = 0;
+  let exposed = 0;
+  let matches = 0;
+  let background = 0;
+  for (let p = 0; p < total; p++) {
+    const i = p * 4;
+    if (portrait[i + 3] < 16) background++;
+    if (back[i + 3] < 16) continue;
+    opaque++;
+    if (covered[p] || portrait[i + 3] < 16) continue;
+    visible[p] = 1;
+    if (back[i + 3] < 210 || portrait[i + 3] < 210) continue;
+    exposed++;
+    const diff =
+      Math.abs(back[i] - portrait[i]) +
+      Math.abs(back[i + 1] - portrait[i + 1]) +
+      Math.abs(back[i + 2] - portrait[i + 2]);
+    if (diff <= 48) matches++;
+  }
+  // An unrelated or reframed generation must never get cut to the wrong silhouette.
+  if (background < total * 0.02 || matches < Math.max(64, opaque * 0.05, exposed * 0.65)) {
+    return back;
+  }
+
+  // Grow only through connected hair. A dilation across a gap would leave floating
+  // copies of the front locks when the head turns.
+  const radius = landmarks.headRadius[0];
+  const core = erodeMask(visible, width, height, Math.max(1, Math.round(radius * 0.01)));
+  const queue = new Int32Array(total);
+  let end = 0;
+  for (let p = 0; p < total; p++) {
+    if (core[p]) queue[end++] = p;
+  }
+  if (!end) return back;
+  let overlap = Math.max(3, Math.round(radius * 0.12));
+  const extend = (p: number) => {
+    if (core[p] || (!visible[p] && (overlap <= 0 || !covered[p])) || back[p * 4 + 3] < 16) return;
+    core[p] = 1;
+    queue[end++] = p;
+  };
+  let start = 0;
+  // Limit hidden overlap only. A visible strand may be much longer than it is wide.
+  for (; start < end; overlap--) {
+    const stop = end;
+    while (start < stop) {
+      const p = queue[start++];
+      const x = p % width;
+      if (x > 0) extend(p - 1);
+      if (x + 1 < width) extend(p + 1);
+      if (p >= width) extend(p - width);
+      if (p + width < total) extend(p + width);
+    }
+  }
+  const out = new Uint8ClampedArray(back);
+  for (let p = 0; p < total; p++) {
+    const a = p * 4 + 3;
+    if (!core[p]) out[a] = 0;
+    else if (!covered[p]) out[a] = Math.min(out[a], portrait[a]);
+  }
+  return out;
+}
+
 /**
  * Splits matted back hair into `back_hair` (central body behind neck) + `hair_tail_l` + `hair_tail_r`
  * ONLY along genuine transparent vertical valleys beside the neck/shoulders (such as twin-tails or

@@ -231,10 +231,13 @@ function buildPortraitPrompt(description: string, stylePrompt: string): string {
   ].join(' ');
 }
 
+const backHairPrompt =
+  'Isolate ONLY the back hair and ponytails with their ties. Preserve the exact length, outer strands and open gaps between curls, along the cheeks, neck and shoulders. Continue existing strands behind occluders just enough for head turns. Do not add long hair, fill empty space, or duplicate the front crown, bangs, cheek locks or hairpins. Remove the face, ears, neck and clothing.';
+
 function buildNativeSplitPrompt(): string {
   return [
     'Decompose this front-facing anime VTuber illustration into 4 clean, pixel-aligned RGBA layers with transparent backgrounds and fully inpainted occluded regions for Live2D rigging:',
-    '1. Back hair (COMPLETE continuous back-hair silhouette behind the head, temples, neck, shoulders, and twin-tails ONLY — paint the ENTIRE occluded area behind the head, face, temples, neck, and shoulders SOLID with natural darker shaded inner hair matching the hairstyle; NEVER leave a hollow white cutout hole in the middle of the head)',
+    `1. ${backHairPrompt}`,
     '2. Head & face (bald head base with forehead cleanly inpainted, eyes, brows, nose, closed mouth, ears, and neck ONLY; NO hair and NO clothes)',
     '3. Body & outfit (collar, clothes, torso, and arms ONLY; NO head and NO hair)',
     '4. Front hair (top crown, bangs, side locks, and hairpins ONLY, with empty transparent space where the face sits)',
@@ -247,13 +250,13 @@ function buildSinglePassSplitPrompt(part: 'back_hair' | 'head' | 'body' | 'bangs
     'Keep the EXACT same pixel alignment, canvas framing, scale, lineart, and colors as the reference image. Output ONLY on a pure uniform solid white #FFFFFF background with ZERO shadow, ZERO text, and ZERO extra elements.';
   switch (part) {
     case 'back_hair':
-      return `Isolate ONLY the BACK HAIR (the complete continuous back-hair silhouette behind the head, crown, temples, neck, shoulders, and twin-tails/ponytails including twin-tail hair ties/ribbons) from this reference character. CRITICAL FOR LIVE2D RIGGING: paint the ENTIRE occluded interior behind the head, face, temples, ears, neck, and shoulders 100% SOLID with natural darker shaded inner hair strands matching the character's hair color and flow — DO NOT leave a hollow white face cutout hole in the middle of the hair, and DO NOT expand hair outside the reference character's outer silhouette. Completely remove the face, skin, eyes, front forehead bangs, ears, neck, and all clothing/body. ${shared}`;
+      return `${backHairPrompt} ${shared}`;
     case 'head':
       return `Isolate ONLY the HEAD, FACE, EARS, AND NECK (bald head base with forehead cleanly inpainted in matching skin tone, crisp dark jawline and cheek contour, exact same eyes, lashes, eyebrows, small nose, closed mouth, blush, ears, and neck) from this reference character. Completely remove ALL hair, ribbons, hairpins, and all clothing/body. ${shared}`;
     case 'body':
       return `Isolate ONLY the BODY, CLOTHING, COLLAR, AND ARMS (cleanly inpainting the collar opening and upper neck area where hair or chin overlapped) from this reference character. Completely remove the head, face, and ALL hair. ${shared}`;
     case 'bangs':
-      return `Isolate ONLY the FRONT HAIR (top hair crown, ahoge, front forehead bangs, and cheek-framing front side locks ONLY — DO NOT include twin-tails, back hair, or rear twin-tail ribbons/bows) from this reference character. Completely remove the face, eyes, ears, neck, back hair/twin-tails, twin-tail ribbons, and all clothing/body, leaving pure white where the face sits. ${shared}`;
+      return `Isolate ONLY the FRONT HAIR (top hair crown, ahoge, front forehead bangs, hairpins and cheek-framing front side locks ONLY — DO NOT include twin-tails, back hair, or rear twin-tail ribbons/bows) from this reference character. Completely remove the face, eyes, ears, neck, back hair/twin-tails, twin-tail ribbons, and all clothing/body, leaving pure white where the face sits. ${shared}`;
   }
 }
 
@@ -1244,6 +1247,7 @@ export function Live2DStudio({
       mouthOpenSettled.status === 'fulfilled' ? mouthOpenSettled.value : undefined;
 
     const decomposed = await decomposeFineAiLayers({
+      reference: { bytes: portraitBytes, mimeType: portraitMime },
       backHair: baseParts.back_hair,
       body: baseParts.body,
       headFull: baseParts.head,
@@ -1676,6 +1680,7 @@ export function Live2DStudio({
                 snapshotPkg,
                 tolerance,
                 removeBg,
+                aiReferenceBytes ?? undefined,
               )
             : await resplitFrontHairForPackage(
                 src.bytes,
@@ -1805,6 +1810,7 @@ export function Live2DStudio({
                 snapshotPkg,
                 mattingTolerance,
                 true,
+                aiReferenceBytes,
               )
             : await resplitFrontHairForPackage(
                 rawBytes,

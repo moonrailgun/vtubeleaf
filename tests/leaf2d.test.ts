@@ -35,6 +35,7 @@ import {
 } from '../src/leaf2d/matting.ts';
 import {
   computeReconstructionFidelity,
+  constrainBackHairToPortrait,
   decomposeHeadBaseParts,
   deduplicateHairLayers,
   extractFineFacialLayers,
@@ -623,6 +624,35 @@ test('findHeadChinAndNeck stops at the true neck notch and ignores rounded colla
     geo.chinY >= 145 && geo.chinY <= 178,
     `Chin should stay above the neck, got ${geo.chinY}`,
   );
+});
+
+test('back hair follows aligned portrait gaps, retaining thin strands and hidden overlap', () => {
+  const W = 80;
+  const H = 80;
+  const back = new Uint8ClampedArray(W * H * 4);
+  const portrait = new Uint8ClampedArray(back.length);
+  const face = new Uint8ClampedArray(back.length);
+  const index = (x: number, y: number) => (y * W + x) * 4;
+  for (let y = 5; y < 75; y++) {
+    for (let x = 5; x < 70; x++) {
+      const i = index(x, y);
+      if (x < 25 || y < 40) back.set([107, 66, 50, 255], i);
+      if ((x < 25 && y < 40) || x === 12) portrait.set([107, 66, 50, 255], i);
+      if (x >= 25 && y < 30) {
+        face.set([255, 219, 195, 255], i);
+        portrait.set([255, 219, 195, 255], i);
+      }
+    }
+  }
+  const lm = estimateLandmarksHeuristic(face, W, H, true);
+  const cut = constrainBackHairToPortrait(back, portrait, [face], W, H, lm);
+  assert.equal(cut[index(26, 20) + 3], 255, 'overlap under cheek');
+  assert.equal(cut[index(45, 35) + 3], 0, 'air beside neck');
+  assert.equal(cut[index(19, 60) + 3], 0, 'invented length');
+  assert.equal(cut[index(12, 74) + 3], 255, 'one-pixel strand');
+  const unrelated = new Uint8ClampedArray(portrait);
+  for (let i = 0; i < unrelated.length; i += 4) unrelated[i] = 0;
+  assert.equal(constrainBackHairToPortrait(back, unrelated, [face], W, H, lm), back);
 });
 
 test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, and derives pixel-exact landmarks', () => {

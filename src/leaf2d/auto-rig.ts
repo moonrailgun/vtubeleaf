@@ -1,5 +1,6 @@
 import {
   computeReconstructionFidelity,
+  constrainBackHairToPortrait,
   decomposeHeadBaseParts,
   deduplicateHairLayers,
   extractFineFacialLayers,
@@ -930,22 +931,24 @@ async function tryDecodeToTargetSize(
   }
 }
 
-/**
- * High-precision local Live2D decomposition from Wave 1 (backHair, headFull, body, frontHair)
- * and Wave 2 (headBlank, headNoIris, headMouthOpen) AI renders.
- * Produces up to 16-18 pixel-exact transparent PNG layers (back hair + left/right twin-tails,
- * body, blank faceless head, 3-layer eyes [sclera + iris + eyelashes], eyebrows, closed + AI open
- * mouth, left/right side hair locks, front bangs) with zero-drift exact facial landmarks!
- */
+type Portrait = { bytes: Uint8Array; mimeType: string };
+
+async function mattePortrait(reference: Portrait, w: number, h: number, tolerance: number) {
+  const raw = await tryDecodeToTargetSize(reference.bytes, reference.mimeType, w, h);
+  return raw && removeSolidBackground(raw, w, h, tolerance, true);
+}
+
+/** Decompose aligned structural parts and optional facial edits in the full head's coordinates. */
 export async function decomposeFineAiLayers(options: {
-  backHair?: { bytes: Uint8Array; mimeType: string };
-  body?: { bytes: Uint8Array; mimeType: string };
-  headFull: { bytes: Uint8Array; mimeType: string };
-  frontHair?: { bytes: Uint8Array; mimeType: string };
-  headBlank?: { bytes: Uint8Array; mimeType: string };
-  headNoIris?: { bytes: Uint8Array; mimeType: string };
-  headEyesClosed?: { bytes: Uint8Array; mimeType: string };
-  headMouthOpen?: { bytes: Uint8Array; mimeType: string };
+  reference?: Portrait;
+  backHair?: Portrait;
+  body?: Portrait;
+  headFull: Portrait;
+  frontHair?: Portrait;
+  headBlank?: Portrait;
+  headNoIris?: Portrait;
+  headEyesClosed?: Portrait;
+  headMouthOpen?: Portrait;
   tolerance?: number;
 }): Promise<{
   layers: AutoRigLayerInput[];
@@ -1071,10 +1074,11 @@ export async function decomposeFineAiLayers(options: {
   }
 
   // 2. Body layer
+  let bodyMatted: Uint8ClampedArray<ArrayBuffer> | undefined;
   if (options.body) {
     const bodyRaw = await tryDecodeToTargetSize(options.body.bytes, options.body.mimeType, W, H);
     if (bodyRaw) {
-      const bodyMatted = hasNativeAlpha(bodyRaw, W, H)
+      bodyMatted = hasNativeAlpha(bodyRaw, W, H)
         ? bodyRaw
         : removeSolidBackground(bodyRaw, W, H, tol, false);
       layers.push({
@@ -1147,6 +1151,19 @@ export async function decomposeFineAiLayers(options: {
   }
 
   if (backMatted) {
+    if (options.reference && frontMatted && bodyMatted) {
+      const portrait = await mattePortrait(options.reference, W, H, tol);
+      if (portrait) {
+        backMatted = constrainBackHairToPortrait(
+          backMatted,
+          portrait,
+          [headFullMatted, frontMatted, bodyMatted],
+          W,
+          H,
+          hairLandmarks,
+        );
+      }
+    }
     const backParts = splitBackHairLayers(backMatted, W, H, hairLandmarks);
     for (const part of backParts) {
       layers.push({
@@ -1338,6 +1355,7 @@ export async function resplitBackHairForPackage(
   pkg: Leaf2DPackage,
   tolerance = 36,
   removeBackground = true,
+  reference?: Portrait,
 ): Promise<{
   updates: Map<string, Uint8Array>;
   hadNativeAlpha: boolean;
@@ -1389,6 +1407,20 @@ export async function resplitBackHairForPackage(
         cleanedBangs = dedup.frontRgba;
         break;
       }
+    }
+  }
+  if (reference && removeBackground && headRgba && bangsRgba) {
+    const portrait = await mattePortrait(reference, W, H, tolerance);
+    if (portrait) {
+      const covers = [headRgba, cleanedBangs ?? bangsRgba];
+      for (const layer of doc.Layers) {
+        if (!['body', 'neck', 'earL', 'earR', 'hairSideL', 'hairSideR'].includes(layer.Role))
+          continue;
+        const bytes = pkg.files.get(layer.File);
+        const rgba = bytes && (await tryDecodeToTargetSize(bytes, 'image/png', W, H));
+        if (rgba) covers.push(rgba);
+      }
+      backMatted = constrainBackHairToPortrait(backMatted, portrait, covers, W, H, landmarks);
     }
   }
   const parts = splitBackHairLayers(backMatted, W, H, landmarks);
