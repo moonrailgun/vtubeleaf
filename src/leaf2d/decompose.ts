@@ -293,6 +293,11 @@ export function findHeadChinAndNeck(
   return { bx0, by0, bx1, by1, headLeft, headRight, chinY, neckY };
 }
 
+// Antialiased strokes carry skin color well past the edge of the dark ink.
+function strokeAlpha(diff: number): number {
+  return clamp((diff - 10) / 220, 0, 1);
+}
+
 /**
  * Extracts a clean transparent RGBA layer inside a local bounding box using pixel diff + optional
  * solid interior hole fill (so white sclera / teeth stay 100% opaque) + RGB background decontamination.
@@ -307,8 +312,6 @@ function buildCleanDiffRgba(options: {
   bbox: [number, number, number, number];
   fillSolid: boolean;
   coreThreshold?: number;
-  softLow?: number;
-  softRange?: number;
 }): Uint8ClampedArray<ArrayBuffer> {
   const {
     width,
@@ -320,8 +323,6 @@ function buildCleanDiffRgba(options: {
     bbox,
     fillSolid,
     coreThreshold = 18,
-    softLow = 8,
-    softRange = 22,
   } = options;
   const out = new Uint8ClampedArray(width * height * 4);
   const pad = 6;
@@ -366,11 +367,11 @@ function buildCleanDiffRgba(options: {
       // Never materialize transparent source pixels (RGB 0,0,0,0) as solid black foreground!
       if (srcA < 128) continue;
       const d = diffField[gp];
-      let a = clamp((d - softLow) / Math.max(1, softRange), 0, 1);
+      let a = fillSolid ? clamp((d - 8) / 22, 0, 1) : strokeAlpha(d);
       if (inner[sp]) {
         a = 1;
-      } else if (solid[sp] && d > softLow) {
-        a = Math.max(fillSolid ? 0.92 : 0.72, clamp((d - 4) / 14, 0, 1));
+      } else if (fillSolid && solid[sp] && d > 8) {
+        a = Math.max(0.92, clamp((d - 4) / 14, 0, 1));
       }
       a *= srcA / 255;
       if (a <= 0.02) continue;
@@ -1143,7 +1144,6 @@ export function extractFineFacialLayers(options: {
       }
       // Do NOT dilate `eyeCore` outward into identical skin before hole-filling!
       const eyeSolid = fillMaskHoles(eyeCore, rw, rh);
-      const eyeInner = erodeMask(eyeSolid, rw, rh, 1);
       const eyeSolidDil = dilateMask(eyeSolid, rw, rh, 2);
 
       // Verify `headNoIris` covers this eye without transparent holes AND actually preserves the
@@ -1250,7 +1250,8 @@ export function extractFineFacialLayers(options: {
                 localNoIris[s4 + 1] * 0.587 +
                 localNoIris[s4 + 2] * 0.114) /
               255;
-            if (lum < faceSkinLum - 0.14 && localDiffIB[sp] > 18) {
+            // A cool gray shadow on the eye white must stay behind the moving iris.
+            if (lum < Math.min(0.68, faceSkinLum - 0.14) && localDiffIB[sp] > 18) {
               eyeLashMask[sp] = 1;
               if (x < rowLashMinX[y]) rowLashMinX[y] = x;
               if (x > rowLashMaxX[y]) rowLashMaxX[y] = x;
@@ -1416,27 +1417,15 @@ export function extractFineFacialLayers(options: {
                   }
                 }
 
-                // Eyelashes / Eyelid output (strictly gated on actual measured foreground diff so
-                // identical skin pixels never receive opaque lash alpha!).
                 if (
                   localNoIris[s4 + 3] >= 128 &&
                   eyeSolidDil[sp] &&
-                  (lashMask[sp] ||
-                    (lashDil[sp] && scleraMask[sp]) ||
-                    (!scleraMask[sp] && eyeSolidDil[sp]))
+                  (!scleraMask[sp] || lashDil[sp])
                 ) {
-                  const d = Math.max(diffHB[gp], localDiffIB[sp]);
-                  let a = 0;
-                  if (lashMask[sp]) {
-                    a =
-                      d > 14
-                        ? eyeInner[sp]
-                          ? 1
-                          : Math.max(0.88, clamp((d - 6) / 18, 0, 1))
-                        : clamp((d - 8) / 20, 0, 1);
-                  } else if (!scleraMask[sp]) {
-                    a = clamp((d - 8) / 22, 0, 1);
-                  } else if (lashDil[sp]) {
+                  // Removing the iris can bleach the adjoining one-pixel lash rim.
+                  const rim = lashMask[sp] && irisClipDil[sp] && headFull[idx + 3] >= 128;
+                  let a = rim ? 1 : strokeAlpha(localDiffIB[sp]);
+                  if (scleraMask[sp]) {
                     const lum =
                       (localNoIris[s4] * 0.299 +
                         localNoIris[s4 + 1] * 0.587 +
@@ -1445,9 +1434,9 @@ export function extractFineFacialLayers(options: {
                     a = clamp((0.68 - lum) / 0.3, 0, 1);
                   }
                   if (a > 0.03) {
-                    let r = localNoIris[s4];
-                    let g = localNoIris[s4 + 1];
-                    let b = localNoIris[s4 + 2];
+                    let r = rim ? headFull[idx] : localNoIris[s4];
+                    let g = rim ? headFull[idx + 1] : localNoIris[s4 + 1];
+                    let b = rim ? headFull[idx + 2] : localNoIris[s4 + 2];
                     if (!scleraMask[sp] && a > 0.06 && a < 0.96 && headBlank[idx + 3] >= 128) {
                       const inv = 1 - a;
                       r = clamp(Math.round((r - inv * headBlank[idx]) / a), 0, 255);
@@ -1743,7 +1732,7 @@ export function extractFineFacialLayers(options: {
                 continue;
               }
               if (diffCB[gp] > 16) {
-                cRaw[gp] = 1;
+                if (diffCB[gp] > 40) cRaw[gp] = 1;
                 cCount++;
                 if (y < cMinY) cMinY = y;
                 if (y > cMaxY) cMaxY = y;
@@ -1795,6 +1784,10 @@ export function extractFineFacialLayers(options: {
             !stillHasOpenSclera &&
             !stillFullOpenShape
           ) {
+            // Keep the closed lash and nearby crease, excluding remnants of the open eyelid.
+            const arc = findComponents(cRaw, width, height, 12).components[0];
+            if (!arc) continue;
+            const margin = Math.round(openEyeH * 0.1);
             const closedRgba = buildCleanDiffRgba({
               width,
               height,
@@ -1802,11 +1795,8 @@ export function extractFineFacialLayers(options: {
               bgRgba: headBlank,
               diffField: diffCB,
               regionMask: cRaw,
-              bbox: [cx0, cy0, cx1, cy1],
+              bbox: [cx0, arc.y0 - margin, cx1, arc.y1 + margin],
               fillSolid: false,
-              coreThreshold: 15,
-              softLow: 7,
-              softRange: 20,
             });
             pendingClosed.push({
               id: `eye_closed_${idSuf}`,
@@ -1826,7 +1816,7 @@ export function extractFineFacialLayers(options: {
     }
   }
 
-  // 6. Extract Left & Right Eyebrows!
+  // 6. Extract eyebrows.
   if (browLComp) {
     layers.push({
       id: 'brow_l',

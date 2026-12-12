@@ -676,8 +676,11 @@ test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, 
   for (const ex of [96, 164]) {
     // Upper lash arch
     paintEllipse(headNoIris, ex, 114, 21, 9, 46, 30, 26);
+    headNoIris.set([200, 178, 165, 255], (104 * W + ex) * 4); // soft outer edge
     // Clean off-white sclera
     paintEllipse(headNoIris, ex, 124, 18, 13, 250, 250, 252);
+    paintEllipse(headNoIris, ex, 116, 6, 2, 184, 182, 190);
+    headNoIris.set([146, 140, 140, 255], (111 * W + ex) * 4);
     // Eyebrow
     paintEllipse(headNoIris, ex, 92, 18, 4, 88, 56, 44);
   }
@@ -687,6 +690,7 @@ test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, 
   // Full head: add green irises + dark pupils + white highlight inside each sclera!
   const headFull = new Uint8ClampedArray(headNoIris);
   for (const ex of [96, 164]) {
+    headFull.set([46, 30, 26, 255], (111 * W + ex) * 4);
     paintEllipse(headFull, ex, 124, 11, 12, 48, 148, 92);
     paintEllipse(headFull, ex, 124, 5, 6, 20, 48, 34);
     paintEllipse(headFull, ex - 4, 120, 3, 3, 255, 255, 255);
@@ -696,6 +700,7 @@ test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, 
   const headEyesClosed = new Uint8ClampedArray(headBlank);
   for (const ex of [96, 164]) {
     paintEllipse(headEyesClosed, ex, 92, 18, 4, 88, 56, 44); // same eyebrow
+    paintEllipse(headEyesClosed, ex, 105, 9, 1, 220, 188, 174); // residual open lid
     paintEllipse(headEyesClosed, ex, 127, 20, 4, 48, 30, 26); // sleek closed eyelash arc
   }
   paintEllipse(headEyesClosed, 130, 174, 15, 3, 98, 58, 52); // same closed smile
@@ -723,6 +728,18 @@ test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, 
     res.layers.find((l) => l.role === 'mouthOpen')!.rgba[(197 * W + 130) * 4 + 3] > 200,
     'retain the curved bottom of an open smile below the estimated jaw cutoff',
   );
+  const lash = res.layers.find((l) => l.role === 'eyelidL')!.rgba;
+  assert.equal(lash[(116 * W + 96) * 4 + 3], 0, 'shadow stays behind the iris');
+  assert.equal(lash[(111 * W + 96) * 4], 46, 'no pale seam between dark lashes and iris');
+  const outer = (104 * W + 96) * 4;
+  const coverage = lash[outer + 3] / 255;
+  assert.ok(coverage > 0.2 && coverage < 0.5, 'the lash edge carries no opaque skin');
+  assert.ok(
+    Math.abs(lash[outer] * coverage + headBlank[outer] * (1 - coverage) - headFull[outer]) < 3,
+  );
+  const closed = res.layers.find((l) => l.role === 'eyeClosedL')!.rgba;
+  assert.equal(closed[(105 * W + 96) * 4 + 3], 0, 'no duplicate open crease when blinking');
+  assert.equal(closed[(127 * W + 96) * 4 + 3], 255, 'dark closed lash remains opaque');
 
   const roles = new Set(res.layers.map((l) => l.role));
   for (const required of [
