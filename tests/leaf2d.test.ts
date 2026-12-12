@@ -757,6 +757,23 @@ test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, 
     'Expected bilateral ear separation',
   );
 
+  // A tapered jaw can extend well below the estimated chin. The neck shadow stays on the neck.
+  const outlined = new Uint8ClampedArray(headBlank);
+  for (let x = 112; x <= 148; x++) {
+    const jaw = 217 - Math.round(0.42 * Math.abs(x - 130));
+    for (let y = jaw; y < 256; y++) {
+      const ink = y <= jaw + 1 || x === 112 || x === 148;
+      outlined.set(ink ? [75, 40, 35, 255] : [226, 160, 148, 255], (y * W + x) * 4);
+    }
+  }
+  const split = decomposeHeadBaseParts(outlined, W, H, { ...res.landmarks, chinY: 199 });
+  const neck = split.extraLayers.find((l) => l.role === 'neck')!.rgba;
+  const tip = (217 * W + 130) * 4;
+  assert.equal(split.headRgba[tip + 3], 255);
+  assert.ok(neck[tip] > 150 && neck[tip + 3] > 200, 'no duplicate jaw on neck');
+  assert.equal(split.headRgba[(223 * W + 130) * 4 + 3], 0, 'no neck shadow on chin');
+  assert.equal(split.headRgba[(231 * W + 112) * 4 + 3], 0, 'no neck outline on chin');
+
   // Hair duplicate ribbon deduplication removes outer identical ribbon pixels from front hair cleanly!
   const dupFront = makeBuf();
   const dupBack = makeBuf();

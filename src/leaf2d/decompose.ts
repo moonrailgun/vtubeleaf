@@ -3495,10 +3495,13 @@ export function decomposeHeadBaseParts(
         : landmarks.headRadius[0] * 0.68;
     const neckHalfW = Math.max(18, Math.round(neckWMeasured * 0.52));
 
-    // Search tightly around `geoChinV` (±14px, never diving down into a choker/collar below the neck!)
-    // and require genuine local contrast against cheek skin above BEFORE moving off `geoChinV`!
+    // On large portraits the tip of a V-shaped jaw can extend past the neck notch.
     const vSearchTop = Math.max(mouthV + 10, Math.floor(geoChinV - 14));
-    const vSearchBot = Math.min(height, Math.ceil(geoChinV + 14));
+    const extra = Math.min(
+      landmarks.headRadius[1] * 0.25,
+      neckVFromGeo - geoChinV + neckHalfW * 0.25,
+    );
+    const vSearchBot = Math.min(height, Math.ceil(geoChinV + Math.max(14, extra)));
     let centerChinV = geoChinV;
     let bestCenterScore = 0;
     let foundCenterStroke = false;
@@ -3569,7 +3572,10 @@ export function decomposeHeadBaseParts(
       const du = u / jawSpan;
       // Smooth anime V-chin baseline rising gently from `centerChinV` across the neck width.
       const nomV =
-        centerChinV - Math.min(0.65, du * du) * Math.max(16, landmarks.headRadius[1] * 0.16);
+        centerChinV -
+        (useDarkLineart
+          ? distU * 0.42
+          : Math.min(0.65, du * du) * Math.max(16, landmarks.headRadius[1] * 0.16));
       if (useDarkLineart && distU <= neckColBound) {
         let bestV = nomV;
         let bestScore = 0;
@@ -3621,17 +3627,29 @@ export function decomposeHeadBaseParts(
       if (useDarkLineart) {
         const refUp = sampleFaceLum(u, topV - 6);
         const refLum = refUp.a >= 180 ? refUp.lum : skinMedLum;
-        const maxStrokePx = Math.max(12, Math.round(landmarks.headRadius[1] * 0.34));
+        // Stop at the shaded neck, even when the shadow is darker than the cheek.
+        const minContrast = Math.max(0.14, (refLum - sampleFaceLum(u, topV).lum) * 0.5);
+        const maxStrokePx = Math.max(8, Math.round(landmarks.headRadius[1] * 0.05));
         for (let dv = 1; dv <= maxStrokePx; dv++) {
           const s = sampleFaceLum(u, topV + dv);
-          if (s.a >= 160 && refLum - s.lum > 0.14) {
-            botV = topV + dv;
+          if (s.a >= 160 && refLum - s.lum > minContrast) {
+            // A dark stroke that continues straight down is the neck outline.
+            botV = topV + (dv === maxStrokePx ? 1 : dv);
           } else {
             break;
           }
         }
       }
       smoothJawBotV[ui] = botV;
+    }
+    // Follow the rising jaw outwards without picking up the vertical neck contours.
+    if (useDarkLineart) {
+      for (const dir of [-1, 1]) {
+        for (let u = 1; u <= neckColBound; u++) {
+          const ui = dir * u - uMin;
+          smoothJawBotV[ui] = Math.min(smoothJawBotV[ui], smoothJawBotV[ui - dir] + 0.5);
+        }
+      }
     }
 
     const neckRgba = new Uint8ClampedArray(total * 4);
