@@ -425,6 +425,8 @@ test('solid background removal preserves interior white eyes while stripping out
       }
     }
   }
+  // JPEG noise in an enclosed curl can leave a gray speck on a dark background.
+  rgba.set([244, 244, 244, 255], (20 * W + 20) * 4);
   assert.equal(hasNativeAlpha(rgba, W, H), false);
   const matted = removeSolidBackground(rgba, W, H, 30);
   // Corner background becomes transparent

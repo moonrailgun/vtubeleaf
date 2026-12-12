@@ -277,26 +277,18 @@ export function removeSolidBackground(
     trySeed(width - 1, y);
   }
 
-  while (head < tail) {
-    const pos = queue[head++];
-    const x = pos % width;
-    const y = (pos - x) / width;
-    const neighbors = [
-      x > 0 ? pos - 1 : -1,
-      x + 1 < width ? pos + 1 : -1,
-      y > 0 ? pos - width : -1,
-      y + 1 < height ? pos + width : -1,
-    ];
-    for (let k = 0; k < 4; k++) {
-      const next = neighbors[k];
-      if (next < 0 || visited[next]) continue;
-      visited[next] = 1;
-      if (isBgColor(out, next * 4, tolerance)) {
-        isBg[next] = 1;
-        queue[tail++] = next;
-      }
+  const flood = () => {
+    while (head < tail) {
+      const pos = queue[head++];
+      const x = pos % width;
+      const y = (pos - x) / width;
+      if (x > 0) trySeed(x - 1, y);
+      if (x + 1 < width) trySeed(x + 1, y);
+      if (y > 0) trySeed(x, y - 1);
+      if (y + 1 < height) trySeed(x, y + 1);
     }
-  }
+  };
+  flood();
 
   // Optional interior background-cavity pass for hair/wing/tail layers (e.g. face cutout & curl gaps
   // inside back hair). Require a strict background color match on BOTH neutral and chroma backdrops
@@ -338,9 +330,13 @@ export function removeSolidBackground(
       if (cTail >= 24 && distSum / cTail <= meanLimit) {
         for (let i = 0; i < cTail; i++) {
           isBg[compQueue[i]] = 1;
+          queue[tail++] = compQueue[i];
         }
       }
     }
+    // JPEG noise splits a white curl gap into islands. Grow only from confirmed cavities.
+    visited.set(isBg);
+    flood();
   }
 
   // Zero out definite background pixels.
@@ -390,7 +386,7 @@ export function removeSolidBackground(
       let aaFgR = r0;
       let aaFgG = g0;
       let aaFgB = b0;
-      if (pass === 0 && d >= softLimit && !hasChromaSpill) {
+      if (pass === 0 && !hasChromaSpill) {
         const px = pos % width;
         const py = (pos - px) / width;
         let fgR = 0;
