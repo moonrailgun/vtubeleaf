@@ -839,6 +839,7 @@ test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, 
   assert.ok(neck[tip] > 150 && neck[tip + 3] > 200, 'no duplicate jaw on neck');
   assert.equal(split.headRgba[(223 * W + 130) * 4 + 3], 0, 'no neck shadow on chin');
   assert.equal(split.headRgba[(231 * W + 112) * 4 + 3], 0, 'no neck outline on chin');
+  assert.ok(neck[(191 * W + 130) * 4 + 3] > 200, 'skin extends behind the jaw');
 
   // Hair duplicate ribbon deduplication removes outer identical ribbon pixels from front hair cleanly!
   const dupFront = makeBuf();

@@ -2949,7 +2949,7 @@ export function splitFrontHairLayers(
 /**
  * Separates a matted blank head layer into:
  * - Clean jawline-trimmed `head` (`face_base`, earless when bilateral ears protrude cleanly)
- * - Dedicated `neck` layer below the traced anime jawline contour with `+26px` smooth upward skin
+ * - Dedicated `neck` layer below the traced anime jawline contour with smooth upward skin
  *   extension behind the chin (so `Body → Neck → Head` FK never exposes a chin/collar gap!)
  * - Independent `earL` & `earR` layers behind the cheek with inward overlap (negative X parallax)
  * - Independent foreground `nose` layer (+1.22 parallax) with smooth skin inpainted behind it!
@@ -3732,13 +3732,16 @@ export function decomposeHeadBaseParts(
       for (const dir of [-1, 1]) {
         for (let u = 1; u <= neckColBound; u++) {
           const ui = dir * u - uMin;
-          smoothJawBotV[ui] = Math.min(smoothJawBotV[ui], smoothJawBotV[ui - dir] + 0.5);
+          // Bridge the few pixels where the jaw and the vertical neck outline meet.
+          const edge = (smoothJawBotV[ui - 4] + smoothJawBotV[ui + 4]) * 0.5;
+          smoothJawBotV[ui] = Math.min(smoothJawBotV[ui], smoothJawBotV[ui - dir], edge + 0.5);
         }
       }
     }
 
     const neckRgba = new Uint8ClampedArray(total * 4);
-    const upExtend = Math.max(24, Math.round(landmarks.headRadius[1] * 0.2));
+    // Cover the far side of the neck even when yaw, pitch and roll peak together.
+    const upExtend = Math.max(24, Math.round(landmarks.headRadius[1] * 0.42));
 
     // Sample clean neck skin RGB per face-relative column `u` strictly BELOW `smoothJawBotV[u]`
     // (skipping dark jaw outline pixels!) for the lineless upward extension behind the chin.
@@ -3777,6 +3780,25 @@ export function decomposeHeadBaseParts(
       }
     }
 
+    // Smooth JPEG noise across the hidden fill without blurring the ink at either edge.
+    const radius = Math.max(2, Math.round(neckHalfW * 0.12));
+    const fill = [neckColR, neckColG, neckColB];
+    for (const channel of fill) {
+      const original = channel.slice();
+      for (let u = -neckHalfW; u <= neckHalfW; u++) {
+        const i = u - uMin;
+        if (!neckColValid[i]) continue;
+        let sum = 0;
+        let count = 0;
+        for (let j = i - radius; j <= i + radius; j++) {
+          if (neckColValid[j] && Math.abs(original[j] - original[i]) < 24) {
+            sum += original[j];
+            count++;
+          }
+        }
+        channel[i] = Math.round(sum / count);
+      }
+    }
     const shoulderStartV = centerChinV + 14;
     for (let y = 0; y < height; y++) {
       const row = y * width;
@@ -3806,9 +3828,13 @@ export function decomposeHeadBaseParts(
         if (v >= jBot + 1.5) {
           // Strictly below the full jaw outline belongs to `neck` (ZERO duplicate outline on `neck`!).
           if (a > 0) {
-            neckRgba[idx] = headRgba[idx];
-            neckRgba[idx + 1] = headRgba[idx + 1];
-            neckRgba[idx + 2] = headRgba[idx + 2];
+            // Feather matching skin into the original shading so looking up reveals no second jaw.
+            const blend = neckColValid[ui] ? 1 - smoothstep01(1.5, 9, v - jBot) : 0;
+            for (let c = 0; c < 3; c++) {
+              const color = headRgba[idx + c];
+              const delta = fill[c][ui] - color;
+              neckRgba[idx + c] = Math.abs(delta) < 32 ? color + blend * delta : color;
+            }
             neckRgba[idx + 3] = a;
             headRgba[idx + 3] = 0;
           }
