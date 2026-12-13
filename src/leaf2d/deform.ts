@@ -53,28 +53,61 @@ export function computeBones(
     rootOffset[1] - bodyY * 0.35 * canvasScale,
   );
   const body = Mat2D.mul(root, Mat2D.rotateAround(waist[0], waist[1], bodyZ * 0.48 * DEG));
+  // The head pivots on the breathing, turning torso, before any facial parallax.
+  const torso = bodyLayer(doc, layerMap);
+  let dx = 0;
+  let dy = -breath * 2.8 * canvasScale;
+  if (torso && doc.Rig.Body) {
+    const m = layerMatrix(torso);
+    const [x, y] = Mat2D.apply(Mat2D.invert(m), ...neck);
+    const delta: Vec2 = [0, 0];
+    bodyDisplacement(x, y, doc.Rig.Body, params, torso.Depth ?? 1, delta);
+    dx = m[0] * delta[0] + m[2] * delta[1];
+    dy = m[1] * delta[0] + m[3] * delta[1];
+  }
   const head = Mat2D.mul(
     body,
     Mat2D.mul(
-      Mat2D.translate(angleX * 0.22 * canvasScale, (-breath * 2.8 - angleY * 0.14) * canvasScale),
+      Mat2D.translate(dx + angleX * 0.22 * canvasScale, dy - angleY * 0.14 * canvasScale),
       Mat2D.rotateAround(neck[0], neck[1], angleZ * 0.52 * DEG),
     ),
   );
   return { root, body, head };
 }
 
-function invertAffine2D(m: Affine2D): Affine2D {
-  const det = m[0] * m[3] - m[1] * m[2];
-  if (Math.abs(det) < 1e-12) return [1, 0, 0, 1, 0, 0];
-  const inv = 1 / det;
-  return [
-    m[3] * inv,
-    -m[1] * inv,
-    -m[2] * inv,
-    m[0] * inv,
-    (m[2] * m[5] - m[3] * m[4]) * inv,
-    (m[1] * m[4] - m[0] * m[5]) * inv,
-  ];
+function bodyLayer(doc: Leaf2DDocument, layerMap?: Map<string, Leaf2DLayerSpec>) {
+  const id = doc.Rig.Body?.Layer;
+  const layer = id && (layerMap?.get(id) ?? doc.Layers.find((l) => l.Id === id));
+  return layer && layer.Role === 'body' ? layer : doc.Layers.find((l) => l.Role === 'body');
+}
+
+function bodyDisplacement(
+  x: number,
+  y: number,
+  rig: Leaf2DDocument['Rig']['Body'],
+  params: Record<string, number>,
+  depth: number,
+  out: Vec2,
+  breathY = y,
+) {
+  if (rig?.Sphere) {
+    applySkull3D(
+      x,
+      y,
+      rig.Sphere,
+      (params.ParamBodyAngleX ?? 0) * DEG * 0.65,
+      (params.ParamBodyAngleY ?? 0) * DEG * 0.45,
+      depth * 0.72,
+      'body',
+      out,
+    );
+  } else {
+    out[0] = out[1] = 0;
+  }
+  if (rig?.BreathY) {
+    const lift = (params.ParamBreath ?? 0) * 4.6 + (params.ParamBustY ?? 0) * 3.2;
+    out[1] -= lift * smoothstep(rig.BreathY[0], rig.BreathY[1], breathY);
+  }
 }
 
 function resolveDefaultLayerDepth(
@@ -645,7 +678,7 @@ function applySway(
 export type LayerDeformContext = {
   doc: Leaf2DDocument;
   layer: Leaf2DLayerSpec;
-  layerMap: Map<string, Leaf2DLayerSpec>;
+  layerMap?: Map<string, Leaf2DLayerSpec>;
   bones: Record<Leaf2DBone, Affine2D>;
   params: Record<string, number>;
   /** World transform from part image pixels into scene pixels (bone * layerMatrix). */
@@ -666,95 +699,16 @@ export function transformHeadPointToScene(
   bones: Record<Leaf2DBone, Affine2D>,
   params: Record<string, number>,
 ): Vec2 {
-  const headRig = doc.Rig.Head;
-  const thx = (params.ParamAngleX ?? 0) * DEG * 0.46;
-  const thy = (params.ParamAngleY ?? 0) * DEG * 0.34;
-  const {
-    hasSeparateEyeL,
-    hasSeparateEyeR,
-    hasSeparateBrowL,
-    hasSeparateBrowR,
-    hasSeparateMouth,
-    hasSeparateEars,
-    hasSeparateNeck,
-  } = getHeadRoleFlags(doc);
-
-  // Apply the exact same head-mesh facial morphs before 3D skull projection so procedural blush,
-  // chin shadow, and mouth overlays stay glued to the actual deformed skin surface!
-  let mx = x;
-  let my = y;
-  const tmp: [number, number] = [0, 0];
-  const eyeLOpen = params.ParamEyeLOpen ?? 1;
-  const eyeROpen = params.ParamEyeROpen ?? 1;
-  const eyeLSmile = params.ParamEyeLSmile ?? 0;
-  const eyeRSmile = params.ParamEyeRSmile ?? 0;
-  const eyeBallX = params.ParamEyeBallX ?? 0;
-  const eyeBallY = params.ParamEyeBallY ?? 0;
-  const browLY = params.ParamBrowLY ?? 0;
-  const browRY = params.ParamBrowRY ?? 0;
-  const mouthOpen = params.ParamMouthOpenY ?? 0;
-  const mouthForm = params.ParamMouthForm ?? 0;
-  const mouthX = params.ParamMouthX ?? 0;
-  if (!hasSeparateEyeL) {
-    applyEllipse(mx, my, headRig.EyeL, eyeLOpen, 0.9, eyeBallX, eyeBallY, eyeLSmile, tmp);
-    mx = tmp[0];
-    my = tmp[1];
-  }
-  if (!hasSeparateEyeR) {
-    applyEllipse(mx, my, headRig.EyeR, eyeROpen, 0.9, eyeBallX, eyeBallY, eyeRSmile, tmp);
-    mx = tmp[0];
-    my = tmp[1];
-  }
-  if (headRig.BrowL && !hasSeparateBrowL) {
-    applyBrow(mx, my, headRig.BrowL, browLY, -1, tmp);
-    mx = tmp[0];
-    my = tmp[1];
-  }
-  if (headRig.BrowR && !hasSeparateBrowR) {
-    applyBrow(mx, my, headRig.BrowR, browRY, 1, tmp);
-    mx = tmp[0];
-    my = tmp[1];
-  }
-  if (headRig.Mouth.Mode === 'squash' && !hasSeparateMouth) {
-    applyEllipse(mx, my, headRig.Mouth, mouthOpen, 0.88, mouthX * 0.4, 0, mouthForm * 0.5, tmp);
-    mx = tmp[0];
-    my = tmp[1];
-  } else if (hasSeparateMouth) {
-    applyMouthProcedural(mx, my, headRig.Mouth, mouthOpen * 0.55, 0, 0, tmp);
-    mx = tmp[0];
-    my = tmp[1];
-  } else if (headRig.Mouth.Mode !== 'layer') {
-    applyMouthProcedural(mx, my, headRig.Mouth, mouthOpen, mouthForm, mouthX, tmp);
-    mx = tmp[0];
-    my = tmp[1];
-  }
-
-  const disp: [number, number] = [0, 0];
-  const neckW = hasSeparateNeck ? 1 : smoothstep(headRig.NeckFade[1], headRig.NeckFade[0], my);
-  applySkull3D(
-    mx,
-    my,
-    headRig.Sphere,
-    thx,
-    thy,
-    headLayer.Depth ?? 1,
-    'head',
-    disp,
-    hasSeparateEars,
-  );
-  let qx = mx + disp[0] * neckW;
-  let qy = my + disp[1] * neckW;
-  if (headLayer.Sway?.length) {
-    for (let s = 0; s < headLayer.Sway.length; s++) {
-      const spec = headLayer.Sway[s];
-      const paramId = spec.Param ?? headLayer.PhysicsParam ?? 'ParamHairBack';
-      applySway(qx, qy, spec, params[paramId] ?? 0, tmp);
-      qx = tmp[0];
-      qy = tmp[1];
-    }
-  }
-  const m = Mat2D.mul(bones[headLayer.Bone] ?? bones.head, layerMatrix(headLayer));
-  return Mat2D.apply(m, qx, qy);
+  const point = new Float32Array([x, y]);
+  deformLayerVertices(point, point, {
+    doc,
+    layer: headLayer,
+    bones,
+    params,
+    matrix: Mat2D.mul(bones[headLayer.Bone] ?? bones.head, layerMatrix(headLayer)),
+    headParallaxRatio: 1,
+  });
+  return [point[0], point[1]];
 }
 
 /**
@@ -767,7 +721,7 @@ export function deformLayerVertices(
   ctx: LayerDeformContext,
 ): void {
   const { doc, layer, bones, params } = ctx;
-  const m = ctx.matrix;
+  const m = layer.Role === 'neck' ? Mat2D.mul(bones.head, layerMatrix(layer)) : ctx.matrix;
   const m0 = m[0],
     m1 = m[1],
     m2 = m[2],
@@ -788,9 +742,6 @@ export function deformLayerVertices(
   const mouthOpen = params.ParamMouthOpenY ?? 0;
   const mouthForm = params.ParamMouthForm ?? 0;
   const mouthX = params.ParamMouthX ?? 0;
-  const bodyX = params.ParamBodyAngleX ?? 0;
-  const bodyY = params.ParamBodyAngleY ?? 0;
-  const breath = params.ParamBreath ?? 0;
   const armLA = params.ParamArmLA ?? 0;
   const armRA = params.ParamArmRA ?? 0;
   const hairFront = params.ParamHairFront ?? 0;
@@ -799,7 +750,6 @@ export function deformLayerVertices(
   const hairSideTip = params.ParamHairSideTip ?? hairSide * 0.7;
   const hairBack = params.ParamHairBack ?? 0;
   const hairBackTip = params.ParamHairBackTip ?? hairBack * 0.7;
-  const bustY = params.ParamBustY ?? 0;
   const eyeBounce = params.ParamEyeBounce ?? 0;
   const eyeJiggleX = params.ParamEyeJiggleX ?? 0;
   const eyeJiggleY = params.ParamEyeJiggleY ?? 0;
@@ -857,7 +807,7 @@ export function deformLayerVertices(
   const headLayerSpec =
     ctx.layerMap?.get(headRig.Layer) ?? doc.Layers.find((l) => l.Id === headRig.Layer);
   const headSurfaceDepth = headLayerSpec ? resolveDefaultLayerDepth(headLayerSpec, hairRig) : 1;
-  const bodyLayerSpec = doc.Layers.find((l) => l.Role === 'body');
+  const bodyLayerSpec = bodyLayer(doc, ctx.layerMap);
   const bodySurfaceDepth = bodyLayerSpec ? resolveDefaultLayerDepth(bodyLayerSpec, hairRig) : 1;
   const backHairLayerSpec = doc.Layers.find((l) => l.Role === 'backHair');
   const bangsLayerSpec = doc.Layers.find((l) => l.Role === 'bangs' || l.Role === 'hair');
@@ -881,25 +831,29 @@ export function deformLayerVertices(
     : headSurfaceDepth;
   const crownY = headSphere.Center[1] + headSphere.Radius[1] * 0.18;
 
-  // For `neck` 3-tier Body -> Neck -> Head FK, map each neck rest point into common scene rest
-  // space -> sibling local space so mismatched layer Positions, Scales, Spheres, or defaults still
-  // meet with 0px endpoint error!
-  let neckToHeadLocal: Affine2D | undefined;
-  let neckToBodyLocal: Affine2D | undefined;
-  let neckHeadWorldMat: Affine2D | undefined;
-  let neckBodyWorldMat: Affine2D | undefined;
-  let neckFadeTop = headRig.NeckFade[0];
-  let neckFadeBot = headRig.NeckFade[1];
-  if (role === 'neck') {
-    const neckRestMat = layerMatrix(layer);
-    const headRestMat = headLayerSpec ? layerMatrix(headLayerSpec) : neckRestMat;
-    const bodyRestMat = bodyLayerSpec ? layerMatrix(bodyLayerSpec) : neckRestMat;
-    neckToHeadLocal = Mat2D.mul(invertAffine2D(headRestMat), neckRestMat);
-    neckToBodyLocal = Mat2D.mul(invertAffine2D(bodyRestMat), neckRestMat);
-    neckHeadWorldMat = Mat2D.mul(bones[headLayerSpec?.Bone ?? 'head'] ?? bones.head, headRestMat);
-    neckBodyWorldMat = Mat2D.mul(bones[bodyLayerSpec?.Bone ?? 'body'] ?? bones.body, bodyRestMat);
-    neckFadeTop = headRig.NeckFade[0];
-    neckFadeBot = headRig.NeckFade[1];
+  // Bind both separate and baked-in necks in rest space, even for cropped or scaled layers.
+  let toHead: Affine2D | undefined;
+  let toBody: Affine2D | undefined;
+  let bodyWorld: Affine2D | undefined;
+  let [neckTop, neckBase] = headRig.NeckFade;
+  if (role === 'neck' || (isFacialRole && !hasSeparateNeck && bodyLayerSpec)) {
+    const restMat = layerMatrix(layer);
+    const invHead = Mat2D.invert(headLayerSpec ? layerMatrix(headLayerSpec) : restMat);
+    const bodyMat = bodyLayerSpec ? layerMatrix(bodyLayerSpec) : restMat;
+    toHead = Mat2D.mul(invHead, restMat);
+    toBody = Mat2D.mul(Mat2D.invert(bodyMat), restMat);
+    bodyWorld = Mat2D.mul(bones[bodyLayerSpec?.Bone ?? 'body'], bodyMat);
+    const ry = Math.max(1, headRig.Sphere.Radius[1]);
+    const pivot = doc.Rig.Neck;
+    const pivotLayer =
+      ctx.layerMap?.get(pivot.Layer) ?? doc.Layers.find((l) => l.Id === pivot.Layer);
+    if (pivotLayer) {
+      const pivotY = Mat2D.apply(Mat2D.mul(invHead, layerMatrix(pivotLayer)), ...pivot.Point)[1];
+      // Leave room below a baked-in chin for the jaw and its attached features to move.
+      neckBase = clamp(pivotY + (role === 'neck' ? 0 : 0.07 * ry), neckTop, neckBase);
+    }
+    // A baked-in jaw needs a longer ramp to avoid folding the cheek mesh into the collar.
+    neckTop = Math.min(neckTop, neckBase - ry * (role === 'neck' ? 0.24 : 0.75));
   }
 
   const tmp: [number, number] = [0, 0];
@@ -982,74 +936,14 @@ export function deformLayerVertices(
           y = tmp[1];
         }
       }
-      const neckW = hasSeparateNeck ? 1 : smoothstep(headRig.NeckFade[1], headRig.NeckFade[0], y);
+      const neckW =
+        hasSeparateNeck || toBody ? 1 : smoothstep(headRig.NeckFade[1], headRig.NeckFade[0], y);
       if (neckW > 1e-4) {
         // Evaluate 3D skull projection on the MORPHED coordinates `(x, y)` so composing skull turn
         // over a closed eye preserves positive triangle orientation (zero inverted eye triangles!).
         applySkull3D(x, y, headRig.Sphere, thx, thy, depth, 'head', disp, hasSeparateEars);
         x += disp[0] * neckW;
         y += disp[1] * neckW;
-      }
-    } else if (role === 'neck') {
-      // Unified Body -> Neck -> Head 3-tier smooth FK bend in common rest coordinates:
-      // Lower endpoint matches the actual posed `body` surface; upper endpoint matches `head`!
-      if (neckToHeadLocal && neckToBodyLocal && neckHeadWorldMat && neckBodyWorldMat) {
-        const hx0 = neckToHeadLocal[0] * x + neckToHeadLocal[2] * y + neckToHeadLocal[4];
-        const hy0 = neckToHeadLocal[1] * x + neckToHeadLocal[3] * y + neckToHeadLocal[5];
-        const bx0 = neckToBodyLocal[0] * x + neckToBodyLocal[2] * y + neckToBodyLocal[4];
-        const by0 = neckToBodyLocal[1] * x + neckToBodyLocal[3] * y + neckToBodyLocal[5];
-
-        const tRaw = clamp((neckFadeBot - hy0) / Math.max(1, neckFadeBot - neckFadeTop), 0, 1);
-        // Linear-weighted bend keeps slope bounded across neckFade without shifting endpoints!
-        const tBend = 0.85 * tRaw + 0.15 * (tRaw * tRaw * (3 - 2 * tRaw));
-
-        let bodyXLocal = bx0;
-        let bodyYLocal = by0;
-        if (bodyRig?.BreathY) {
-          const bw = smoothstep(bodyRig.BreathY[0], bodyRig.BreathY[1], bodyYLocal);
-          bodyYLocal -= (breath * 4.6 + bustY * 3.2) * bw;
-        }
-        if (bodyRig?.Sphere) {
-          applySkull3D(
-            bx0,
-            by0,
-            bodyRig.Sphere,
-            bodyX * DEG * 0.65,
-            bodyY * DEG * 0.45,
-            bodySurfaceDepth * 0.72,
-            'body',
-            disp,
-          );
-          bodyXLocal += disp[0];
-          bodyYLocal += disp[1];
-        }
-        const bx =
-          neckBodyWorldMat[0] * bodyXLocal + neckBodyWorldMat[2] * bodyYLocal + neckBodyWorldMat[4];
-        const by =
-          neckBodyWorldMat[1] * bodyXLocal + neckBodyWorldMat[3] * bodyYLocal + neckBodyWorldMat[5];
-
-        let hx = hx0;
-        let hy = hy0;
-        if (tBend > 1e-4) {
-          applySkull3D(
-            hx0,
-            hy0,
-            headRig.Sphere,
-            thx,
-            thy,
-            headSurfaceDepth,
-            'head',
-            dispAlt,
-            hasSeparateEars,
-          );
-          hx += dispAlt[0];
-          hy += dispAlt[1];
-        }
-        const wx = neckHeadWorldMat[0] * hx + neckHeadWorldMat[2] * hy + neckHeadWorldMat[4];
-        const wy = neckHeadWorldMat[1] * hx + neckHeadWorldMat[3] * hy + neckHeadWorldMat[5];
-        out[i] = bx + (wx - bx) * tBend;
-        out[i + 1] = by + (wy - by) * tBend;
-        continue;
       }
     } else if (role === 'earL' || role === 'earR') {
       // Pin inner ear root vertices to the actual posed cheek surface displacement and blend smoothly
@@ -1329,24 +1223,9 @@ export function deformLayerVertices(
           y = tmp[1];
         }
       }
-      if (bodyRig?.BreathY) {
-        const bw = smoothstep(bodyRig.BreathY[0], bodyRig.BreathY[1], y);
-        y -= (breath * 4.6 + bustY * 3.2) * bw;
-      }
-      if (bodyRig?.Sphere) {
-        applySkull3D(
-          rest[i],
-          rest[i + 1],
-          bodyRig.Sphere,
-          bodyX * DEG * 0.65,
-          bodyY * DEG * 0.45,
-          depth * 0.72,
-          'body',
-          disp,
-        );
-        x += disp[0];
-        y += disp[1];
-      }
+      bodyDisplacement(rest[i], rest[i + 1], bodyRig, params, depth, disp, y);
+      x += disp[0];
+      y += disp[1];
     } else if (role === 'accessory' || role === 'blush') {
       if (layer.Bone === 'head') {
         applySkull3D(rest[i], rest[i + 1], headSphere, thx, thy, parallaxDepth, 'hair', disp);
@@ -1366,9 +1245,25 @@ export function deformLayerVertices(
       }
     }
 
-    out[i] = m0 * x + m2 * y + m4;
-    out[i + 1] = m1 * x + m3 * y + m5;
+    let wx = m0 * x + m2 * y + m4;
+    let wy = m1 * x + m3 * y + m5;
+    if (toHead && toBody && bodyWorld) {
+      const rx = rest[i],
+        ry = rest[i + 1];
+      const hy = toHead[1] * rx + toHead[3] * ry + toHead[5];
+      if (hy > neckTop) {
+        const bx = toBody[0] * rx + toBody[2] * ry + toBody[4];
+        const by = toBody[1] * rx + toBody[3] * ry + toBody[5];
+        bodyDisplacement(bx, by, bodyRig, params, bodySurfaceDepth, disp);
+        const tx = bodyWorld[0] * (bx + disp[0]) + bodyWorld[2] * (by + disp[1]) + bodyWorld[4];
+        const ty = bodyWorld[1] * (bx + disp[0]) + bodyWorld[3] * (by + disp[1]) + bodyWorld[5];
+        const t = clamp((neckBase - hy) / (neckBase - neckTop));
+        const bend = role === 'neck' ? smoothstep(0, 1, t) * (0.8 + 0.2 * t) : t * (1 + t - t * t);
+        wx = tx + (wx - tx) * bend;
+        wy = ty + (wy - ty) * bend;
+      }
+    }
+    out[i] = wx;
+    out[i + 1] = wy;
   }
-
-  void bones;
 }

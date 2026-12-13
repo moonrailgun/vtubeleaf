@@ -286,6 +286,84 @@ test('deformLayerVertices drives 3D spherical parallax, blink squash without inv
   }
 });
 
+test('neck follows the head pivot above the jaw and the moving torso at the collar', () => {
+  const doc = parseLeaf2DDocument(
+    JSON.parse(readFileSync(resolve('vendor/models/Leafy/Leafy.leaf2d.json'), 'utf8')),
+  );
+  const head = doc.Layers.find((l) => l.Role === 'head')!;
+  const body = doc.Layers.find((l) => l.Role === 'body')!;
+  const layerMap = new Map(doc.Layers.map((l) => [l.Id, l]));
+  const torso = {
+    ParamBodyAngleX: 10,
+    ParamBodyAngleY: -10,
+    ParamBodyAngleZ: -10,
+    ParamBreath: 1,
+    ParamBustY: 0.4,
+  };
+  const turn = { ...torso, ParamAngleX: -30, ParamAngleY: -30, ParamAngleZ: -30 };
+  const pose = (
+    layer: typeof head,
+    x: number,
+    y: number,
+    params: Record<string, number> = torso,
+  ) => {
+    const bones = computeBones(doc, params, layerMap);
+    const matrix = layerMatrix(layer);
+    const local = Mat2D.apply(Mat2D.mul(Mat2D.invert(matrix), layerMatrix(head)), x, y);
+    const out = new Float32Array(2);
+    deformLayerVertices(new Float32Array(local), out, {
+      doc,
+      layer,
+      layerMap,
+      bones,
+      params,
+      matrix: Mat2D.mul(bones[layer.Bone], matrix),
+      headParallaxRatio: 1,
+    });
+    return out;
+  };
+  const matches = (a: ArrayLike<number>, b: ArrayLike<number>) =>
+    assert.ok(Math.hypot(a[0] - b[0], a[1] - b[1]) < 0.01, `${a} vs ${b}`);
+
+  // The original Leafy texture contains both the jaw and the neck.
+  matches(pose(head, 445, 520, turn), pose(body, 445, 520, turn));
+  const a = pose(head, 398, 452, turn);
+  const b = pose(head, 404, 452, turn);
+  const c = pose(head, 398, 458, turn);
+  assert.ok((b[0] - a[0]) * (c[1] - a[1]) > (c[0] - a[0]) * (b[1] - a[1]), 'folded cheek');
+  matches(
+    a,
+    transformHeadPointToScene(398, 452, doc, head, computeBones(doc, turn, layerMap), turn),
+  );
+  const mouth: typeof head = { ...head, Id: 'mouth', Role: 'mouth' };
+  doc.Layers.push(mouth);
+  // Pitch sculpts the jaw separately. Isolate yaw and roll to check the mouth attachment.
+  const yaw = { ...turn, ParamAngleY: 0 };
+  matches(pose(head, 480, 445, yaw), pose(mouth, 480, 445, yaw));
+
+  // Cropped layers have different local coordinates for the same point.
+  const neck: typeof head = {
+    ...body,
+    Id: 'neck',
+    Role: 'neck',
+    Scale: 0.85,
+    Position: [423, 810],
+    Rotation: 8,
+  };
+  doc.Layers.push(neck);
+  layerMap.set(neck.Id, neck);
+  body.Scale = 1.15;
+  body.Rotation = -4;
+  const headPoint = (x: number, y: number, params: Record<string, number>) =>
+    Mat2D.apply(Mat2D.mul(computeBones(doc, params, layerMap).head, layerMatrix(head)), x, y);
+  const [x, y] = doc.Rig.Neck.Point;
+  matches(headPoint(x, y, torso), pose(body, x, y));
+  for (const side of [-35, 35]) {
+    matches(pose(neck, x + side, y, turn), pose(body, x + side, y, turn));
+    matches(pose(neck, x + side, y - 70, turn), headPoint(x + side, y - 70, turn));
+  }
+});
+
 test('Leaf2DPhysicsEngine responds to head turns, wind, strength, and fixed FPS controls', () => {
   const engine = new Leaf2DPhysicsEngine(DEFAULT_LEAF2D_PHYSICS);
   const params: Record<string, number> = {
