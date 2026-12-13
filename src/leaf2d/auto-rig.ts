@@ -731,20 +731,7 @@ export async function buildLeaf2DPackage(options: {
           .getContext('2d', { willReadFrequently: true })!
           .getImageData(0, 0, landmarkTargetCanvas.width, landmarkTargetCanvas.height).data;
 
-    const mpLandmarks = await detectLandmarksWithMediaPipe(landmarkTargetCanvas);
-    landmarks = mpLandmarks
-      ? snapAnimeEyesAndMouth(
-          landmarkTargetRgba,
-          landmarkTargetCanvas.width,
-          landmarkTargetCanvas.height,
-          mpLandmarks,
-        )
-      : estimateLandmarksHeuristic(
-          landmarkTargetRgba,
-          landmarkTargetCanvas.width,
-          landmarkTargetCanvas.height,
-          isHeadOnly,
-        );
+    landmarks = await detectLandmarksOnCanvas(landmarkTargetCanvas, landmarkTargetRgba, isHeadOnly);
 
     // When the user manually imported separate role-tagged facial feature PNGs (`eyeL`, `eyeR`, `mouth`,
     // `browL`, `browR`) aligned with the head canvas, derive exact anchors from those feature layers
@@ -1594,9 +1581,17 @@ export async function detectLandmarksOnImage(
 ): Promise<DetectedFacialLandmarks> {
   const decoded = await bytesToCanvas(bytes, mimeType);
   const rgba = decoded.ctx.getImageData(0, 0, decoded.width, decoded.height).data;
-  const mp = await detectLandmarksWithMediaPipe(decoded.canvas);
-  if (mp) return snapAnimeEyesAndMouth(rgba, decoded.width, decoded.height, mp);
-  return estimateLandmarksHeuristic(rgba, decoded.width, decoded.height, isHeadOnly);
+  return detectLandmarksOnCanvas(decoded.canvas, rgba, isHeadOnly);
+}
+
+async function detectLandmarksOnCanvas(
+  canvas: HTMLCanvasElement,
+  rgba: Uint8ClampedArray,
+  isHeadOnly: boolean,
+): Promise<DetectedFacialLandmarks> {
+  const mp = await detectLandmarksWithMediaPipe(canvas);
+  if (mp) return snapAnimeEyesAndMouth(rgba, canvas.width, canvas.height, mp);
+  return estimateLandmarksHeuristic(rgba, canvas.width, canvas.height, isHeadOnly);
 }
 
 /**
