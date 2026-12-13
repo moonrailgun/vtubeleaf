@@ -2,12 +2,12 @@
   "schema": 1,
   "inputs": {
     "LICENSE": "dbf5b94233912b21c2d6c30f6bc621c54feb014eb182e6ad8fe9fc3e55781e3d",
-    "package-lock.json": "687fe59ff34e53ed92bfa8c5f50a2c7d89b7b0b86a5f7e266b85eea544c7dc60",
+    "package-lock.json": "4d6d563b8b40b7f0e2a21f9c1f941845e8b718ab78090f3fb03c36ef5ac3ed08",
     "scripts/licenses.hbs": "d610eaccb5fa21eda12278ccb82387c024deb4c65ebe64fdfa706c2a06cb620d",
     "scripts/licenses.mjs": "435e51b6bea761c64d7e8cae1e28797db5e12c808595be456f6737bb49e95ee0",
     "scripts/setup-assets.mjs": "266596132d87c5426fb8bb55601155a1c36570a31fdabdde358cb895595c176a",
-    "src-tauri/Cargo.lock": "c6fc82280d5345170d8ef3db74e68b69cbeac5addbbeab24ef3c3d35fedae7b6",
-    "src-tauri/Cargo.toml": "aa17d91add37a6771e476ca4f24316882691371b386f0d8b983e36eb8a828799",
+    "src-tauri/Cargo.lock": "9601ee8abeea87bbd0c197a4a026e6bceae75d91cbe2e7a88a0d9e95be749f1f",
+    "src-tauri/Cargo.toml": "6c4afe3aa4476ef43f2eb36f4b614507b3c0ab2d72821be4ce11a6593d005260",
     "src-tauri/about.toml": "5023e7d6d9b2a82666774bce222a7e0c3296f21a90c4461dd2c46117b8f6afa8"
   },
   "outputs": {

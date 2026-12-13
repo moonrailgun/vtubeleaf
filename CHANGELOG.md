@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.4.0 · 2026-12-14
+
 ### Added
 
 - Built-in AI-generated Live2D-style character **Leafy** is now ready out of the box in "Library", with 3D head turns, blinking, eye gaze, talking mouth, cheek blush, twin-tail and bangs physics, 6 expressions, and 5 motions.
