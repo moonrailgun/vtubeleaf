@@ -839,7 +839,28 @@ test('extractFineFacialLayers splits 3-layer eyes, eyebrows, closed/open mouth, 
   assert.ok(neck[tip] > 150 && neck[tip + 3] > 200, 'no duplicate jaw on neck');
   assert.equal(split.headRgba[(223 * W + 130) * 4 + 3], 0, 'no neck shadow on chin');
   assert.equal(split.headRgba[(231 * W + 112) * 4 + 3], 0, 'no neck outline on chin');
-  assert.ok(neck[(191 * W + 130) * 4 + 3] > 200, 'skin extends behind the jaw');
+
+  // Without a blank-face pass, keep all facial details and require an actual jaw stroke.
+  const simple = decomposeHeadBaseParts(outlined, W, H, { ...res.landmarks, chinY: 199 }, 'full');
+  assert.deepEqual(
+    simple.extraLayers.map((l) => l.role),
+    ['neck'],
+  );
+  assert.deepEqual(simple.headRgba.subarray(0, 190 * W * 4), outlined.subarray(0, 190 * W * 4));
+  assert.ok(
+    simple.extraLayers[0].rgba[(191 * W + 130) * 4 + 3] > 200,
+    'skin extends behind the jaw',
+  );
+  // Face detection can place the chin halfway down the neck on an anime portrait.
+  const misplaced = { ...res.landmarks, chinY: 240, neck: [130, 255] as [number, number] };
+  const corrected = decomposeHeadBaseParts(outlined, W, H, misplaced, 'full');
+  assert.equal(corrected.extraLayers[0]?.role, 'neck');
+  assert.ok(Math.abs(corrected.landmarks.chinY - 217) <= 2);
+  assert.ok(corrected.landmarks.neck[1] > 217 && corrected.landmarks.neck[1] < 240);
+  const uncut = decomposeHeadBaseParts(headBlank, W, H, misplaced, 'full');
+  assert.deepEqual(uncut.extraLayers, []);
+  assert.deepEqual(uncut.headRgba, headBlank);
+  assert.equal(uncut.landmarks, misplaced);
 
   // Hair duplicate ribbon deduplication removes outer identical ribbon pixels from front hair cleanly!
   const dupFront = makeBuf();

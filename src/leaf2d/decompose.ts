@@ -2947,7 +2947,7 @@ export function splitFrontHairLayers(
 }
 
 /**
- * Separates a matted blank head layer into:
+ * Separates a matted head layer. On a full face, only split a clearly outlined neck.
  * - Clean jawline-trimmed `head` (`face_base`, earless when bilateral ears protrude cleanly)
  * - Dedicated `neck` layer below the traced anime jawline contour with smooth upward skin
  *   extension behind the chin (so `Body → Neck → Head` FK never exposes a chin/collar gap!)
@@ -2959,9 +2959,11 @@ export function decomposeHeadBaseParts(
   width: number,
   height: number,
   landmarks: DetectedFacialLandmarks,
+  source: 'blank' | 'full' = 'blank',
 ): {
   headRgba: Uint8ClampedArray<ArrayBuffer>;
   extraLayers: ExtractedRgbaLayer[];
+  landmarks: DetectedFacialLandmarks;
 } {
   const total = width * height;
   const headRgba = new Uint8ClampedArray(headBlank);
@@ -2972,15 +2974,17 @@ export function decomposeHeadBaseParts(
   const eyeRy = Math.max(8, (landmarks.eyeL.radius[1] + landmarks.eyeR.radius[1]) * 0.5);
   const eyeSpan = Math.max(24, landmarks.eyeR.center[0] - landmarks.eyeL.center[0]);
   const mouthY = landmarks.mouth.center[1];
-  const chinY = landmarks.chinY;
   const headGeo = findHeadChinAndNeck(headRgba, width, height, eyeY);
+  // A face detector can place an anime chin below the narrowest part of the neck.
+  const misplacedChin = source === 'full' && landmarks.chinY >= headGeo.neckY;
+  const chinY = misplacedChin ? headGeo.chinY : landmarks.chinY;
 
   // 1. Extract foreground Nose dot / shadow cleanly and inpaint seamless cheek skin behind it!
   const nx0 = clamp(Math.floor(faceCx - eyeSpan * 0.16), 2, width - 3);
   const nx1 = clamp(Math.ceil(faceCx + eyeSpan * 0.16), nx0 + 1, width - 3);
   const ny0 = clamp(Math.floor(eyeY + eyeRy * 0.72), 2, height - 3);
   const ny1 = clamp(Math.ceil(mouthY - Math.max(10, eyeRy * 0.65)), ny0 + 1, height - 3);
-  if (ny1 - ny0 >= 8 && nx1 - nx0 >= 8) {
+  if (source === 'blank' && ny1 - ny0 >= 8 && nx1 - nx0 >= 8) {
     const rs: number[] = [];
     const gs: number[] = [];
     const bs: number[] = [];
@@ -3233,7 +3237,7 @@ export function decomposeHeadBaseParts(
     Number.isFinite(faceRowLeftU[refBotVi]) &&
     refBotV > refTopV + 20;
 
-  if (hasFaceRefs) {
+  if (source === 'blank' && hasFaceRefs) {
     const earExtTopV = Math.min(earSearchTopV, Math.round(-eyeRy * 2.2));
     const earExtBotV = Math.max(earSearchBotV, Math.round(chinVFromLm - 4));
     const baseCheekL = new Float32Array(vLen);
@@ -3636,6 +3640,12 @@ export function decomposeHeadBaseParts(
       }
     }
 
+    // A full face has no matching blank edit to verify a guessed cut.
+    if (source === 'full' && !foundCenterStroke) return { headRgba, extraLayers, landmarks };
+    if (misplacedChin) {
+      const tip = fromFaceY(0, centerChinV);
+      landmarks = { ...landmarks, chinY: tip, neck: [faceCx, Math.max(headGeo.neckY, tip + 4)] };
+    }
     const useDarkLineart = foundCenterStroke;
     const jawSpan = Math.max(neckHalfW + 14, landmarks.headRadius[0] * 0.65);
     const neckColBound = neckHalfW + 8;
@@ -3930,7 +3940,7 @@ export function decomposeHeadBaseParts(
     });
   }
 
-  return { headRgba, extraLayers };
+  return { headRgba, extraLayers, landmarks };
 }
 
 /**

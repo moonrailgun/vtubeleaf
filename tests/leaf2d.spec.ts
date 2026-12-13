@@ -425,7 +425,12 @@ test('Live2D Model Studio delivers full 3-column creation, layer editing, rig ov
   await page.locator('#ai-pick-single').click();
   await page.locator('#ai-rig-single-split').click();
   await expect(page.locator('#ai-save-model')).toBeEnabled({ timeout: 15000 });
-  await expect(page.locator('[data-studio-layer]')).toHaveCount(4);
+  // The mock returns the same face for every refinement. Leafy's outlined neck still splits out.
+  const layers = page.locator('[data-studio-layer]');
+  await expect(layers).toHaveCount(5);
+  expect(
+    await layers.evaluateAll((rows) => rows.map((row) => row.getAttribute('data-studio-layer'))),
+  ).toEqual(['bangs', 'head', 'body', 'neck', 'back_hair']);
   await expect(page.locator('#studio-layers-back-source')).toBeVisible();
   await page.locator('#studio-focus-face').click();
   await expect(page.locator('#live2d-studio')).not.toContainText('100%');

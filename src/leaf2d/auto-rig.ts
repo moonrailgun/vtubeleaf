@@ -7,6 +7,7 @@ import {
   sealBackHairHeadCavity,
   splitBackHairLayers,
   splitFrontHairLayers,
+  type ExtractedRgbaLayer,
 } from './decompose.ts';
 import {
   buildRigSpecFromLandmarks,
@@ -958,8 +959,8 @@ export async function decomposeFineAiLayers(options: {
   // 1. Facial fine decomposition via zero-drift pixel subtraction!
   // Decode each optional Wave-2 image independently so a single malformed optional PNG never aborts
   // the rest of the rig or prevents graceful fallback to `headFullMatted`.
-  let usedBlankHead = false;
-  let headSilhouetteMask: Uint8ClampedArray = headFullMatted;
+  let facialLayers: ExtractedRgbaLayer[] = [];
+  let headSilhouetteMask = headFullMatted;
   if (options.headBlank) {
     const headBlankRaw = await tryDecodeToTargetSize(
       options.headBlank.bytes,
@@ -1002,58 +1003,42 @@ export async function decomposeFineAiLayers(options: {
       });
 
       if (facial && facial.layers.length >= 2) {
-        usedBlankHead = true;
-        const cleanBlank = facial.alignedHeadBlank ?? headBlankMatted;
-        headSilhouetteMask = cleanBlank;
+        facialLayers = facial.layers;
+        headSilhouetteMask = facial.alignedHeadBlank ?? headBlankMatted;
         exactLandmarks = facial.landmarks;
         if (facial.hasOpenMouthLayer) mouthMode = 'layer';
-
-        // Further separate blank head into clean jawline-trimmed `head` (`face_base`),
-        // `neck` (extended +26px behind chin on body bone), bilateral `earL`/`earR`, and foreground `nose`!
-        const headParts = decomposeHeadBaseParts(cleanBlank, W, H, facial.landmarks);
-
-        layers.push({
-          id: 'head',
-          name: 'Head Base',
-          role: 'head',
-          bytes: await rgbaToPngBytes(headParts.headRgba, W, H),
-          mimeType: 'image/png',
-          skipAutoAlign: true,
-          hasPreparedAlpha: true,
-        });
-        for (const hp of headParts.extraLayers) {
-          layers.push({
-            id: hp.id,
-            name: hp.name,
-            role: hp.role,
-            bytes: await rgbaToPngBytes(hp.rgba, hp.width, hp.height),
-            mimeType: 'image/png',
-            skipAutoAlign: true,
-            hasPreparedAlpha: true,
-          });
-        }
-        for (const fl of facial.layers) {
-          layers.push({
-            id: fl.id,
-            name: fl.name,
-            role: fl.role,
-            bytes: await rgbaToPngBytes(fl.rgba, fl.width, fl.height),
-            mimeType: 'image/png',
-            skipAutoAlign: true,
-            hasPreparedAlpha: true,
-          });
-        }
       }
     }
   }
 
-  // Fallback to full head if Wave 2 blank-head diff wasn't available or drifted.
-  if (!usedBlankHead) {
+  // Measure the intact face before cutting the neck, including when facial refinement failed.
+  if (!exactLandmarks) {
+    headFullDecoded.ctx.putImageData(new ImageData(headFullMatted, W, H), 0, 0);
+    exactLandmarks = await detectLandmarksOnCanvas(headFullDecoded.canvas, headFullMatted, true);
+  }
+  const parts = decomposeHeadBaseParts(
+    headSilhouetteMask,
+    W,
+    H,
+    exactLandmarks,
+    facialLayers.length ? 'blank' : 'full',
+  );
+  exactLandmarks = parts.landmarks;
+  layers.push({
+    id: 'head',
+    name: facialLayers.length ? 'Head Base' : 'Head & Face',
+    role: 'head',
+    bytes: await rgbaToPngBytes(parts.headRgba, W, H),
+    mimeType: 'image/png',
+    skipAutoAlign: true,
+    hasPreparedAlpha: true,
+  });
+  for (const part of [...parts.extraLayers, ...facialLayers]) {
     layers.push({
-      id: 'head',
-      name: 'Head & Face',
-      role: 'head',
-      bytes: await rgbaToPngBytes(headFullMatted, W, H),
+      id: part.id,
+      name: part.name,
+      role: part.role,
+      bytes: await rgbaToPngBytes(part.rgba, part.width, part.height),
       mimeType: 'image/png',
       skipAutoAlign: true,
       hasPreparedAlpha: true,
@@ -1080,9 +1065,6 @@ export async function decomposeFineAiLayers(options: {
     }
   }
 
-  // Ensure landmarks exist for geometric hair splitting even if Wave 2 fell back.
-  const hairLandmarks = exactLandmarks ?? estimateLandmarksHeuristic(headFullMatted, W, H, true);
-
   // 3 & 4. Back hair + Front hair with automatic duplicate ribbon & top-crown deduplication!
   let backMatted: Uint8ClampedArray<ArrayBuffer> | undefined;
   let frontMatted: Uint8ClampedArray<ArrayBuffer> | undefined;
@@ -1095,7 +1077,7 @@ export async function decomposeFineAiLayers(options: {
     );
     if (backRaw) {
       backMatted = hasNativeAlpha(backRaw, W, H)
-        ? clearBakedWhiteSkullCutout(backRaw, W, H, hairLandmarks)
+        ? clearBakedWhiteSkullCutout(backRaw, W, H, exactLandmarks)
         : removeSolidBackground(backRaw, W, H, tol, true);
     }
   }
@@ -1119,7 +1101,7 @@ export async function decomposeFineAiLayers(options: {
       backMatted,
       W,
       H,
-      hairLandmarks,
+      exactLandmarks,
       headSilhouetteMask,
       frontMatted,
     );
@@ -1130,7 +1112,7 @@ export async function decomposeFineAiLayers(options: {
       backMatted,
       W,
       H,
-      hairLandmarks,
+      exactLandmarks,
       headSilhouetteMask,
     );
     frontMatted = deduped.frontRgba;
@@ -1147,11 +1129,11 @@ export async function decomposeFineAiLayers(options: {
           [headFullMatted, frontMatted, bodyMatted],
           W,
           H,
-          hairLandmarks,
+          exactLandmarks,
         );
       }
     }
-    const backParts = splitBackHairLayers(backMatted, W, H, hairLandmarks);
+    const backParts = splitBackHairLayers(backMatted, W, H, exactLandmarks);
     for (const part of backParts) {
       layers.push({
         id: part.id,
@@ -1166,7 +1148,7 @@ export async function decomposeFineAiLayers(options: {
   }
 
   if (frontMatted) {
-    const frontParts = splitFrontHairLayers(frontMatted, W, H, hairLandmarks);
+    const frontParts = splitFrontHairLayers(frontMatted, W, H, exactLandmarks);
     for (const part of frontParts) {
       layers.push({
         id: part.id,
